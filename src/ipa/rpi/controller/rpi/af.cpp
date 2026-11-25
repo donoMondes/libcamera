@@ -63,6 +63,7 @@ Af::CfgParams::CfgParams()
 	  confClip(512),
 	  skipFrames(5),
 	  checkForIR(false),
+	  scanFromCurrent(false),
 	  map()
 {
 }
@@ -143,6 +144,10 @@ int Af::CfgParams::read(const libcamera::ValueNode &params)
 	readNumber<uint32_t>(confClip, params, "conf_clip");
 	readNumber<uint32_t>(skipFrames, params, "skip_frames");
 	readNumber<bool>(checkForIR, params, "check_for_ir");
+
+	/* Optional: keep the historical behaviour (scan from focusMin) by default. */
+	if (params.contains("scan_from_current"))
+		readNumber<bool>(scanFromCurrent, params, "scan_from_current");
 
 	if (params.contains("map"))
 		map = params["map"].get<ipa::Pwl>(ipa::Pwl{});
@@ -735,7 +740,16 @@ void Af::startAF()
 
 void Af::startProgrammedScan()
 {
-	if (!initted_ || mode_ != AfModeContinuous ||
+	/*
+	 * By default, a triggered (AfModeAuto) scan always starts from
+	 * focusMin. With "scan_from_current", it starts from the current lens
+	 * position like a CAF scan: Coarse1 probes one direction and reverses
+	 * if the peak was not bracketed. This avoids a visible trip to infinity
+	 * and a full sweep when the lens is already close to focus.
+	 */
+	bool fromCurrent = mode_ == AfModeContinuous || cfg_.scanFromCurrent;
+
+	if (!initted_ || !fromCurrent ||
 	    fsmooth_ <= cfg_.ranges[range_].focusMin + 2.0 * cfg_.speeds[speed_].stepCoarse) {
 		ftarget_ = cfg_.ranges[range_].focusMin;
 		scanStep_ = cfg_.speeds[speed_].stepCoarse;

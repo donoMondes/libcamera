@@ -115,6 +115,7 @@ private:
 		uint32_t confClip;	       	/* PDAF confidence cell max (sensor-specific) */
 		uint32_t skipFrames;	       	/* frames to skip at start or modeswitch */
 		bool checkForIR;                /* Set this if PDAF is unreliable in IR light */
+		bool scanFromCurrent;		/* Triggered CDAF scans start from current lens position */
 		libcamera::ipa::Pwl map;       	/* converts dioptres -> lens driver position */
 
 		CfgParams();
