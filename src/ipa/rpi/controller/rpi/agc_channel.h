@@ -112,7 +112,8 @@ private:
 	bool updateLockStatus(DeviceStatus const &deviceStatus);
 	AgcConfig config_;
 	void housekeepConfig();
-	void fetchCurrentExposure(DeviceStatus const &deviceStatus);
+	void fetchApertureStatus(Metadata *imageMetadata, double &frameFactor);
+	void fetchCurrentExposure(DeviceStatus const &deviceStatus, double frameFactor);
 	void fetchAwbStatus(Metadata *imageMetadata);
 	void computeGain(StatisticsPtr &statistics, Metadata *imageMetadata,
 			 double &gain, double &targetY);
@@ -153,6 +154,14 @@ private:
 	double ev_;
 	libcamera::utils::Duration flickerPeriod_;
 	libcamera::utils::Duration maxExposureTime_;
+	/*
+	 * With a known lens aperture N, exposures are handled internally as
+	 * exposureTime * gain / N^2 ("effective" exposure), so that an iris
+	 * change is compensated on the same frame. apertureFactor_ is N^2 for
+	 * the most recently commanded aperture, 1.0 while it is unknown.
+	 */
+	double apertureFactor_;
+	bool apertureKnown_;
 	libcamera::utils::Duration fixedExposureTime_;
 	double fixedGain_;
 };

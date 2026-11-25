@@ -19,6 +19,7 @@
 #include "../awb_status.h"
 #include "../device_status.h"
 #include "../histogram.h"
+#include "../iris_status.h"
 #include "../lux_status.h"
 #include "../metadata.h"
 
@@ -273,7 +274,8 @@ AgcChannel::AgcChannel()
 	: meteringMode_(nullptr), exposureMode_(nullptr), constraintMode_(nullptr),
 	  frameCount_(0), lockCount_(0),
 	  lastTargetExposure_(0s), ev_(1.0), flickerPeriod_(0s),
-	  maxExposureTime_(0s), fixedExposureTime_(0s), fixedGain_(0.0)
+	  maxExposureTime_(0s), apertureFactor_(1.0), apertureKnown_(false),
+	  fixedExposureTime_(0s), fixedGain_(0.0)
 {
 	/* Set AWB default values in case early frames have no updates in metadata. */
 	awb_.gainR = 1.0;
@@ -434,7 +436,7 @@ void AgcChannel::switchMode(CameraMode const &cameraMode,
 	Duration fixedExposureTime = limitExposureTime(fixedExposureTime_);
 	double fixedGain = limitGain(fixedGain_);
 	if (fixedExposureTime && fixedGain_) {
-		filtered_.totalExposureNoDG = fixedExposureTime * fixedGain;
+		filtered_.totalExposureNoDG = fixedExposureTime * fixedGain / apertureFactor_;
 		filtered_.totalExposure = filtered_.totalExposureNoDG;
 	} else if (status_.totalExposureValue) {
 		/*
@@ -461,7 +463,7 @@ void AgcChannel::switchMode(CameraMode const &cameraMode,
 
 		Duration exposureTime = fixedExposureTime ? fixedExposureTime : config_.defaultExposureTime;
 		double gain = fixedGain ? fixedGain : config_.defaultAnalogueGain;
-		filtered_.totalExposure = exposureTime * gain;
+		filtered_.totalExposure = exposureTime * gain / apertureFactor_;
 		filtered_.totalExposureNoDG = filtered_.totalExposure;
 	}
 
@@ -495,8 +497,11 @@ void AgcChannel::process(StatisticsPtr &stats, DeviceStatus const &deviceStatus,
 	 * configuration, that kind of thing.
 	 */
 	housekeepConfig();
+	/* Lens aperture (if any) for this frame and for the frames to come. */
+	double frameFactor;
+	fetchApertureStatus(imageMetadata, frameFactor);
 	/* Get the current exposure values for the frame that's just arrived. */
-	fetchCurrentExposure(deviceStatus);
+	fetchCurrentExposure(deviceStatus, frameFactor);
 	/* Compute the total gain we require relative to the current exposure. */
 	double gain, targetY;
 	computeGain(stats, imageMetadata, gain, targetY);
@@ -613,12 +618,41 @@ void AgcChannel::housekeepConfig()
 			   << meteringModeName_;
 }
 
-void AgcChannel::fetchCurrentExposure(DeviceStatus const &deviceStatus)
+void AgcChannel::fetchApertureStatus(Metadata *imageMetadata, double &frameFactor)
+{
+	frameFactor = apertureFactor_;
+
+	IrisStatus irisStatus;
+	if (imageMetadata->get("iris.status", irisStatus) || !irisStatus.targetAperture)
+		return;
+
+	double target = *irisStatus.targetAperture;
+	double newFactor = target * target;
+	if (!apertureKnown_) {
+		/*
+		 * First time we learn the aperture: convert the filtered state
+		 * to effective exposure so the image doesn't jump.
+		 */
+		filtered_.totalExposure = filtered_.totalExposure / newFactor;
+		filtered_.totalExposureNoDG = filtered_.totalExposureNoDG / newFactor;
+		target_.totalExposure = target_.totalExposure / newFactor;
+		target_.totalExposureNoDG = target_.totalExposureNoDG / newFactor;
+		apertureKnown_ = true;
+	}
+	apertureFactor_ = newFactor;
+
+	/* Until the first command has taken effect, assume the target. */
+	double frame = irisStatus.aperture.value_or(target);
+	frameFactor = frame * frame;
+}
+
+void AgcChannel::fetchCurrentExposure(DeviceStatus const &deviceStatus, double frameFactor)
 {
 	current_.exposureTime = deviceStatus.exposureTime;
 	current_.analogueGain = deviceStatus.analogueGain;
 	current_.totalExposure = 0s; /* this value is unused */
-	current_.totalExposureNoDG = current_.exposureTime * current_.analogueGain;
+	/* Effective exposure: brightness depends on t * g / N^2. */
+	current_.totalExposureNoDG = current_.exposureTime * current_.analogueGain / frameFactor;
 	LOG(RPiAgc, Debug) << "Current frame: exposure time " << current_.exposureTime
 			   << " ag " << current_.analogueGain
 			   << " (total " << current_.totalExposureNoDG << ")";
@@ -764,7 +798,7 @@ void AgcChannel::computeTargetExposure(double gain)
 {
 	if (status_.fixedExposureTime && status_.fixedGain) {
 		target_.totalExposure =
-			status_.fixedExposureTime * status_.fixedGain;
+			status_.fixedExposureTime * status_.fixedGain / apertureFactor_;
 	} else {
 		/*
 		 * The statistics reflect the image without digital gain, so the final
@@ -778,7 +812,7 @@ void AgcChannel::computeTargetExposure(double gain)
 		maxExposureTime = limitExposureTime(maxExposureTime);
 		double maxGain = status_.fixedGain ? status_.fixedGain : exposureMode_->gain.back();
 		maxGain = limitGain(maxGain);
-		Duration maxTotalExposure = maxExposureTime * maxGain;
+		Duration maxTotalExposure = maxExposureTime * maxGain / apertureFactor_;
 		target_.totalExposure = std::min(target_.totalExposure, maxTotalExposure);
 	}
 	LOG(RPiAgc, Debug) << "Target totalExposure " << target_.totalExposure;
@@ -885,7 +919,8 @@ void AgcChannel::divideUpExposure()
 	 * seem unnecessary, but it will make more sense when extend this to
 	 * cover variable aperture.
 	 */
-	Duration exposureValue = filtered_.totalExposureNoDG;
+	/* Convert effective exposure to what the sensor needs at this aperture. */
+	Duration exposureValue = filtered_.totalExposureNoDG * apertureFactor_;
 	Duration exposureTime;
 	double gain;
 	exposureTime = status_.fixedExposureTime ? status_.fixedExposureTime
@@ -937,10 +972,12 @@ void AgcChannel::divideUpExposure()
 	double analogueGain = std::min(gain, mode_.maxAnalogueGain);
 
 	/* Finally work out the digital gain that we will need. */
-	filtered_.totalExposureNoDG = analogueGain * exposureTime;
-	double digitalGain = filtered_.totalExposure / filtered_.totalExposureNoDG;
+	Duration sensorExposureNoDG = analogueGain * exposureTime;
+	double digitalGain = filtered_.totalExposure * apertureFactor_ / sensorExposureNoDG;
 	/* Limit dg by what is allowed (and to 1.0 to avoid saturation issues). */
 	digitalGain = std::clamp(digitalGain, 1.0, config_.maxDigitalGain);
+	/* Back to effective units. */
+	filtered_.totalExposureNoDG = sensorExposureNoDG / apertureFactor_;
 	/* Update total exposure, in case the dg went down. */
 	filtered_.totalExposure = filtered_.totalExposureNoDG * digitalGain;
 

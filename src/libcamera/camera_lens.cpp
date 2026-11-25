@@ -95,6 +95,35 @@ int CameraLens::setFocusPosition(int32_t position)
 	return 0;
 }
 
+/**
+ * \brief Set the iris position of the lens
+ * \param[in] position The iris value, in V4L2_CID_IRIS_ABSOLUTE units
+ * \return 0 on success, -ENOTSUP if the driver has no iris control, or
+ * -EINVAL otherwise
+ */
+int CameraLens::setIrisPosition(int32_t position)
+{
+	if (!hasIris())
+		return -ENOTSUP;
+
+	ControlList lensCtrls(subdev_->controls());
+	lensCtrls.set(V4L2_CID_IRIS_ABSOLUTE, static_cast<int32_t>(position));
+
+	if (subdev_->setControls(&lensCtrls))
+		return -EINVAL;
+
+	return 0;
+}
+
+/**
+ * \brief Check whether the lens driver exposes an iris control
+ * \return True if V4L2_CID_IRIS_ABSOLUTE is available
+ */
+bool CameraLens::hasIris() const
+{
+	return subdev_->controls().count(V4L2_CID_IRIS_ABSOLUTE);
+}
+
 int CameraLens::validateLensDriver()
 {
 	int ret = 0;

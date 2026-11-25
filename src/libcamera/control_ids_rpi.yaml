@@ -308,4 +308,18 @@ controls:
         This control returns performance metrics for the CNN processing stage.
         Two values are returned in this span, the runtime of the CNN/DNN stage
         and the DSP stage in milliseconds.
+
+  - Aperture:
+      type: float
+      direction: inout
+      description: |
+        Lens aperture, as an f-number.
+
+        When set, the IPA drives the lens iris through the lens driver's
+        V4L2_CID_IRIS_ABSOLUTE control, using the "rpi.iris" tuning map, and
+        the AGC compensates exposure time and gain on the same frame so that
+        image brightness stays constant.
+
+        Reported in the metadata as the f-number in effect for the frame,
+        once the application has set it at least once.
 ...

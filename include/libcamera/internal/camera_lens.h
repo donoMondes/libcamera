@@ -28,6 +28,8 @@ public:
 
 	int init();
 	int setFocusPosition(int32_t position);
+	int setIrisPosition(int32_t position);
+	bool hasIris() const;
 
 	const std::string &model() const { return model_; }
 

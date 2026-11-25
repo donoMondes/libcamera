@@ -7,6 +7,7 @@
 
 #include "ipa_base.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <span>
@@ -26,6 +27,8 @@
 #include "controller/contrast_algorithm.h"
 #include "controller/denoise_algorithm.h"
 #include "controller/hdr_algorithm.h"
+#include "controller/iris_algorithm.h"
+#include "controller/iris_status.h"
 #include "controller/lux_status.h"
 #include "controller/sharpen_algorithm.h"
 #include "controller/statistics.h"
@@ -167,6 +170,7 @@ int32_t IpaBase::init(const IPASettings &settings, const InitParams &params, Ini
 	}
 
 	lensPresent_ = params.lensPresent;
+	irisPresent_ = false;
 
 	controller_.initialise();
 	helper_->setHwConfig(controller_.getHardwareConfig());
@@ -215,6 +219,13 @@ int32_t IpaBase::configure(const IPACameraSensorInfo &sensorInfo, const ConfigPa
 			lensPresent_ = false;
 		}
 	}
+
+	/* An iris needs both the lens driver control and an "rpi.iris" tuning block. */
+	irisPresent_ = lensPresent_ &&
+		       lensCtrls_.find(V4L2_CID_IRIS_ABSOLUTE) != lensCtrls_.end() &&
+		       controller_.getAlgorithm("iris");
+	if (lensPresent_ && !irisPresent_)
+		LOG(IPARPI, Debug) << "No iris control (driver or rpi.iris tuning missing)";
 
 	/* Setup a metadata ControlList to output metadata. */
 	libcameraMetadata_ = ControlList(controls::controls);
@@ -289,6 +300,16 @@ int32_t IpaBase::configure(const IPACameraSensorInfo &sensorInfo, const ConfigPa
 					    static_cast<float>(max),
 					    static_cast<float>(dflt));
 		}
+	}
+
+	if (irisPresent_) {
+		RPiController::IrisAlgorithm *iris =
+			dynamic_cast<RPiController::IrisAlgorithm *>(controller_.getAlgorithm("iris"));
+		double min, max;
+		iris->getApertureLimits(min, max);
+		ctrlMap[&controls::rpi::Aperture] =
+			ControlInfo(static_cast<float>(min), static_cast<float>(max),
+				    static_cast<float>(iris->getDefaultAperture()));
 	}
 
 	result->controlInfo = ControlInfoMap(std::move(ctrlMap), controls::controls);
@@ -1439,6 +1460,26 @@ void IpaBase::applyControls(const ControlList &controls)
 			break;
 		}
 
+		case controls::rpi::APERTURE: {
+			RPiController::IrisAlgorithm *iris =
+				dynamic_cast<RPiController::IrisAlgorithm *>(controller_.getAlgorithm("iris"));
+			if (!iris || !irisPresent_) {
+				LOG(IPARPI, Warning) << "Could not set APERTURE - no iris";
+				break;
+			}
+
+			std::optional<int32_t> hw = iris->setAperture(ctrl.second.get<float>());
+			if (hw) {
+				const ControlInfo &info = lensCtrls_.find(V4L2_CID_IRIS_ABSOLUTE)->second;
+				int32_t v = std::clamp(*hw, info.min().get<int32_t>(),
+						       info.max().get<int32_t>());
+				ControlList lensCtrls(lensCtrls_);
+				lensCtrls.set(V4L2_CID_IRIS_ABSOLUTE, v);
+				setLensControls.emit(lensCtrls);
+			}
+			break;
+		}
+
 		case controls::HDR_MODE: {
 			HdrAlgorithm *hdr = dynamic_cast<HdrAlgorithm *>(controller_.getAlgorithm("hdr"));
 			if (!hdr) {
@@ -1558,6 +1599,16 @@ void IpaBase::fillDeviceStatus(const ControlList &sensorControls, unsigned int i
 	if (af)
 		deviceStatus.lensPosition = af->getLensPosition();
 
+	if (irisPresent_) {
+		RPiController::IrisAlgorithm *iris =
+			dynamic_cast<RPiController::IrisAlgorithm *>(controller_.getAlgorithm("iris"));
+		IrisStatus irisStatus;
+		irisStatus.aperture = iris->advanceFrame();
+		irisStatus.targetAperture = iris->getTargetAperture();
+		deviceStatus.aperture = irisStatus.aperture;
+		rpiMetadata_[ipaContext].set("iris.status", irisStatus);
+	}
+
 	LOG(IPARPI, Debug) << "Metadata - " << deviceStatus;
 
 	rpiMetadata_[ipaContext].set("device.status", deviceStatus);
@@ -1597,6 +1648,9 @@ void IpaBase::reportMetadata(unsigned int ipaContext)
 			libcameraMetadata_.set(controls::SensorTemperature, *deviceStatus->sensorTemperature);
 		if (deviceStatus->lensPosition)
 			libcameraMetadata_.set(controls::LensPosition, *deviceStatus->lensPosition);
+		if (deviceStatus->aperture)
+			libcameraMetadata_.set(controls::rpi::Aperture,
+					       static_cast<float>(*deviceStatus->aperture));
 	}
 
 	AgcPrepareStatus *agcPrepareStatus = rpiMetadata.getLocked<AgcPrepareStatus>("agc.prepare_status");

@@ -1295,6 +1295,11 @@ void CameraData::setLensControls(const ControlList &controls)
 		ControlValue const &focusValue = controls.get(V4L2_CID_FOCUS_ABSOLUTE);
 		lens->setFocusPosition(focusValue.get<int32_t>());
 	}
+
+	if (lens && controls.contains(V4L2_CID_IRIS_ABSOLUTE)) {
+		ControlValue const &irisValue = controls.get(V4L2_CID_IRIS_ABSOLUTE);
+		lens->setIrisPosition(irisValue.get<int32_t>());
+	}
 }
 
 void CameraData::setSensorControls(ControlList &controls)

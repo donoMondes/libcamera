@@ -211,6 +211,19 @@ using ::libpisp::FrontEnd;
 
 namespace ipa::RPi {
 
+/*
+ * Exposure as seen by the sensor, including the lens aperture when it is known,
+ * so that TDN does not mistake an iris change compensated by the AGC for a
+ * change in image brightness.
+ */
+static utils::Duration effectiveExposure(const DeviceStatus *deviceStatus)
+{
+	utils::Duration exposure = deviceStatus->exposureTime * deviceStatus->analogueGain;
+	if (deviceStatus->aperture && *deviceStatus->aperture > 0.0)
+		exposure = exposure / (*deviceStatus->aperture * *deviceStatus->aperture);
+	return exposure;
+}
+
 class IpaPiSP final : public IpaBase
 {
 public:
@@ -463,7 +476,7 @@ void IpaPiSP::platformPrepareIsp([[maybe_unused]] const PrepareParams &params,
 	be_->SetGlobal(global);
 
 	/* Save this for TDN and HDR on the next frame. */
-	lastExposure_ = deviceStatus->exposureTime * deviceStatus->analogueGain;
+	lastExposure_ = effectiveExposure(deviceStatus);
 
 	/* Lens control */
 	const AfStatus *afStatus = rpiMetadata.getLocked<AfStatus>("af.status");
@@ -773,7 +786,7 @@ void IpaPiSP::applySdn(const SdnStatus *sdnStatus, pisp_be_global_config &global
 void IpaPiSP::applyTdn(const TdnStatus *tdnStatus, const DeviceStatus *deviceStatus,
 		       pisp_be_global_config &global)
 {
-	utils::Duration exposure = deviceStatus->exposureTime * deviceStatus->analogueGain;
+	utils::Duration exposure = effectiveExposure(deviceStatus);
 	pisp_be_tdn_config tdn = {};
 
 	double ratio = tdnReset_ ? 1.0 : exposure / lastExposure_;

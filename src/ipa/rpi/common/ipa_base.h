@@ -108,6 +108,7 @@ private:
 	std::map<unsigned int, MappedFrameBuffer> buffers_;
 
 	bool lensPresent_;
+	bool irisPresent_;
 	bool monoSensor_;
 
 	std::array<RPiController::Metadata, numMetadataContexts> rpiMetadata_;
