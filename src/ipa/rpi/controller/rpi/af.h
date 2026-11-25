@@ -71,6 +71,7 @@ public:
 	void triggerScan() override;
 	void cancelScan() override;
 	void pause(AfPause pause) override;
+	bool syncLensPosition(int32_t hwpos) override;
 
 private:
 	enum class ScanState {

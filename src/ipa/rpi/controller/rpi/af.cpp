@@ -1119,6 +1119,26 @@ bool Af::setLensPosition(double dioptres, int *hwpos, bool force)
 	return changed;
 }
 
+bool Af::syncLensPosition(int32_t hwpos)
+{
+	auto [inv, ok] = cfg_.map.inverse();
+	if (inv.empty()) {
+		LOG(RPiAf, Warning) << "syncLensPosition: lens map cannot be inverted";
+		return false;
+	}
+	if (!ok)
+		LOG(RPiAf, Warning) << "syncLensPosition: lens map is not monotonic";
+
+	double d = cfg_.map.domain().clamp(inv.eval(inv.domain().clamp(hwpos)));
+	LOG(RPiAf, Debug) << "syncLensPosition: hw " << hwpos << " -> " << d;
+
+	/* No slew and no skip: the lens is already there. */
+	ftarget_ = d;
+	fsmooth_ = d;
+	initted_ = true;
+	return true;
+}
+
 std::optional<double> Af::getLensPosition() const
 {
 	/*

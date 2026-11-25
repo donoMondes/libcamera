@@ -76,6 +76,15 @@ public:
 	virtual void triggerScan() = 0;
 	virtual void cancelScan() = 0;
 	virtual void pause(AfPause pause) = 0;
+	/*
+	 * The lens was moved externally to hardware position hwpos: update the
+	 * algorithm's notion of the lens position without moving the lens.
+	 * Returns false if the position could not be converted.
+	 */
+	virtual bool syncLensPosition([[maybe_unused]] int32_t hwpos)
+	{
+		return false;
+	}
 };
 
 } // namespace RPiController

@@ -322,4 +322,18 @@ controls:
 
         Reported in the metadata as the f-number in effect for the frame,
         once the application has set it at least once.
+
+  - LensPositionSync:
+      type: int32_t
+      direction: in
+      description: |
+        Tell the autofocus algorithm where the lens really is, in lens driver
+        (V4L2_CID_FOCUS_ABSOLUTE) units, after it has been moved outside
+        libcamera's control - typically by the focus ring while the lens
+        controller was in a lens-side manual mode.
+
+        The AF algorithm's current and target positions are set to this
+        position (through the inverse of the tuning file's "map") without
+        any slew, so the lens is not moved. Send it in the same request as
+        AfTrigger to start the next scan from the real lens position.
 ...

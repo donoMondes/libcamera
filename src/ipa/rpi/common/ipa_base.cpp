@@ -302,6 +302,12 @@ int32_t IpaBase::configure(const IPACameraSensorInfo &sensorInfo, const ConfigPa
 		}
 	}
 
+	if (lensPresent_ && controller_.getAlgorithm("af")) {
+		const ControlInfo &focus = lensCtrls_.find(V4L2_CID_FOCUS_ABSOLUTE)->second;
+		ctrlMap[&controls::rpi::LensPositionSync] =
+			ControlInfo(focus.min().get<int32_t>(), focus.max().get<int32_t>());
+	}
+
 	if (irisPresent_) {
 		RPiController::IrisAlgorithm *iris =
 			dynamic_cast<RPiController::IrisAlgorithm *>(controller_.getAlgorithm("iris"));
@@ -1477,6 +1483,13 @@ void IpaBase::applyControls(const ControlList &controls)
 				lensCtrls.set(V4L2_CID_IRIS_ABSOLUTE, v);
 				setLensControls.emit(lensCtrls);
 			}
+			break;
+		}
+
+		case controls::rpi::LENS_POSITION_SYNC: {
+			AfAlgorithm *af = dynamic_cast<AfAlgorithm *>(controller_.getAlgorithm("af"));
+			if (!af || !af->syncLensPosition(ctrl.second.get<int32_t>()))
+				LOG(IPARPI, Warning) << "Could not set LENS_POSITION_SYNC";
 			break;
 		}
 
