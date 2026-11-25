@@ -7,6 +7,7 @@
 
 #include "af.h"
 
+#include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <stdlib.h>
@@ -53,7 +54,8 @@ Af::SpeedDependentParams::SpeedDependentParams()
 	  maxSlew(2.0),
 	  pdafFrames(20),
 	  dropoutFrames(6),
-	  stepFrames(4)
+	  stepFrames(4),
+	  sweepStep(0.0)
 {
 }
 
@@ -64,6 +66,9 @@ Af::CfgParams::CfgParams()
 	  skipFrames(5),
 	  checkForIR(false),
 	  scanFromCurrent(false),
+	  gaussianPeak(false),
+	  lumaNormExp(0.0),
+	  lensLatencyFrames(2.0),
 	  map()
 {
 }
@@ -99,6 +104,10 @@ void Af::SpeedDependentParams::read(const libcamera::ValueNode &params)
 	readNumber<uint32_t>(pdafFrames, params, "pdaf_frames");
 	readNumber<uint32_t>(dropoutFrames, params, "dropout_frames");
 	readNumber<uint32_t>(stepFrames, params, "step_frames");
+
+	/* Optional: continuous sweep instead of stepped CDAF scans. */
+	if (params.contains("sweep_step"))
+		readNumber<double>(sweepStep, params, "sweep_step");
 }
 
 int Af::CfgParams::read(const libcamera::ValueNode &params)
@@ -148,6 +157,12 @@ int Af::CfgParams::read(const libcamera::ValueNode &params)
 	/* Optional: keep the historical behaviour (scan from focusMin) by default. */
 	if (params.contains("scan_from_current"))
 		readNumber<bool>(scanFromCurrent, params, "scan_from_current");
+	if (params.contains("gaussian_peak"))
+		readNumber<bool>(gaussianPeak, params, "gaussian_peak");
+	if (params.contains("luma_norm_exp"))
+		readNumber<double>(lumaNormExp, params, "luma_norm_exp");
+	if (params.contains("lens_latency_frames"))
+		readNumber<double>(lensLatencyFrames, params, "lens_latency_frames");
 
 	if (params.contains("map"))
 		map = params["map"].get<ipa::Pwl>(ipa::Pwl{});
@@ -207,6 +222,9 @@ Af::Af(Controller *controller)
 	  scanMinContrast_(1.0e9),
 	  scanStep_(0.0),
 	  scanData_(),
+	  sweepHistory_(),
+	  sweepTail_(0),
+	  scanRefLuma_(0.0),
 	  reportState_(AfState::Idle)
 {
 	/*
@@ -219,7 +237,7 @@ Af::Af(Controller *controller)
 				   getHardwareConfig().focusRegions.height);
 	contrastWeights_.w.reserve(getHardwareConfig().awbRegions.width *
 				   getHardwareConfig().awbRegions.height);
-	scanData_.reserve(32);
+	scanData_.reserve(128);
 }
 
 Af::~Af()
@@ -521,10 +539,24 @@ double Af::findPeak(unsigned i) const
 		else if (i + 1 >= scanData_.size())
 			i--;
 
+		/*
+		 * A defocus contrast curve is closer to a Gaussian than to a
+		 * parabola; fitting the parabola to log(contrast) is then exact
+		 * for a Gaussian and gives a better peak with coarse steps.
+		 */
+		double ya = scanData_[i - 1].contrast;
+		double yb = scanData_[i].contrast;
+		double yc = scanData_[i + 1].contrast;
+		if (cfg_.gaussianPeak && ya > 0.0 && yb > 0.0 && yc > 0.0) {
+			ya = std::log(ya);
+			yb = std::log(yb);
+			yc = std::log(yc);
+		}
+
 		double abx = scanData_[i - 1].focus - scanData_[i].focus;
-		double aby = scanData_[i - 1].contrast - scanData_[i].contrast;
+		double aby = ya - yb;
 		double cbx = scanData_[i + 1].focus - scanData_[i].focus;
-		double cby = scanData_[i + 1].contrast - scanData_[i].contrast;
+		double cby = yc - yb;
 		double denom = 2.0 * (aby * cbx - cby * abx);
 		if (std::abs(denom) >= (1.0 / 64.0) && denom * abx > 0.0) {
 			f = (aby * cbx * cbx - cby * abx * abx) / denom;
@@ -535,6 +567,161 @@ double Af::findPeak(unsigned i) const
 
 	LOG(RPiAf, Debug) << "FindPeak: " << f;
 	return f;
+}
+
+/*
+ * Least-squares fit of a parabola (to contrast, or to log(contrast) when
+ * gaussianPeak is set) over the sweep samples around the maximum, i.e. the
+ * contiguous samples above contrastRatio * max plus one on each side.
+ */
+double Af::fitSweepPeak() const
+{
+	const unsigned n = scanData_.size();
+	const unsigned m = scanMaxIndex_;
+	if (n == 0 || m >= n)
+		return ftarget_;
+
+	const double fm = scanData_[m].focus;
+	const double thresh = cfg_.speeds[speed_].contrastRatio * scanData_[m].contrast;
+	unsigned lo = m, hi = m;
+	while (lo > 0 && scanData_[lo - 1].contrast >= thresh)
+		lo--;
+	while (hi + 1 < n && scanData_[hi + 1].contrast >= thresh)
+		hi++;
+	if (lo > 0)
+		lo--;
+	if (hi + 1 < n)
+		hi++;
+
+	bool useLog = cfg_.gaussianPeak;
+	for (unsigned k = lo; k <= hi && useLog; k++)
+		useLog = scanData_[k].contrast > 0.0;
+
+	double s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, t0 = 0, t1 = 0, t2 = 0;
+	double xmin = 0.0, xmax = 0.0;
+	for (unsigned k = lo; k <= hi; k++) {
+		double x = scanData_[k].focus - fm;
+		double y = useLog ? std::log(scanData_[k].contrast) : scanData_[k].contrast;
+		double x2 = x * x;
+		s0 += 1;
+		s1 += x;
+		s2 += x2;
+		s3 += x2 * x;
+		s4 += x2 * x2;
+		t0 += y;
+		t1 += x * y;
+		t2 += x2 * y;
+		xmin = std::min(xmin, x);
+		xmax = std::max(xmax, x);
+	}
+
+	double f = fm;
+	/* Solve [s4 s3 s2; s3 s2 s1; s2 s1 s0] [a b c] = [t2 t1 t0] (Cramer). */
+	double det = s4 * (s2 * s0 - s1 * s1) - s3 * (s3 * s0 - s1 * s2) +
+		     s2 * (s3 * s1 - s2 * s2);
+	if (hi - lo >= 2 && std::abs(det) > 1.0e-12) {
+		double a = (t2 * (s2 * s0 - s1 * s1) - s3 * (t1 * s0 - s1 * t0) +
+			    s2 * (t1 * s1 - s2 * t0)) / det;
+		double b = (s4 * (t1 * s0 - t0 * s1) - t2 * (s3 * s0 - s1 * s2) +
+			    s2 * (s3 * t0 - t1 * s2)) / det;
+		if (a < 0.0)
+			f = fm + std::clamp(-b / (2.0 * a), xmin, xmax);
+	}
+
+	LOG(RPiAf, Debug) << "FitSweepPeak: " << f << " from " << (hi - lo + 1)
+			  << " samples" << (useLog ? " (log)" : "");
+	return f;
+}
+
+/*
+ * Optionally compensate CDAF contrast for brightness changes (AE moving)
+ * during a scan, relative to the luminance at the first scan sample.
+ */
+double Af::normaliseContrast(double contrast)
+{
+	if (cfg_.lumaNormExp <= 0.0)
+		return contrast;
+
+	double y = std::max(prevAverage_[1], 1.0);
+	if (scanRefLuma_ <= 0.0)
+		scanRefLuma_ = y;
+	return contrast * std::pow(scanRefLuma_ / y, cfg_.lumaNormExp);
+}
+
+/*
+ * Continuous sweep: the lens moves by sweepStep every frame and every frame's
+ * contrast is recorded against the lens position that was in effect when that
+ * frame was exposed, i.e. lensLatencyFrames frames earlier. This avoids the
+ * stepFrames wait of a stepped scan.
+ */
+void Af::doSweep(double contrast)
+{
+	const auto &sp = cfg_.speeds[speed_];
+	const auto &rg = cfg_.ranges[range_];
+	const double lat = std::max(cfg_.lensLatencyFrames, 0.0);
+
+	/* Lens position in effect since the previous frame. */
+	sweepHistory_.push_back(fsmooth_);
+	const size_t maxHist = static_cast<size_t>(std::ceil(lat)) + 2;
+	while (sweepHistory_.size() > maxHist)
+		sweepHistory_.pop_front();
+
+	/*
+	 * Position seen by this contrast sample, with linear interpolation for
+	 * fractional latency. Before the sweep has run long enough, the oldest
+	 * entry is the (stationary) start position, which is correct.
+	 */
+	double back = std::min(lat, static_cast<double>(sweepHistory_.size() - 1));
+	size_t i0 = sweepHistory_.size() - 1 - static_cast<size_t>(std::floor(back));
+	double frac = back - std::floor(back);
+	double focus = sweepHistory_[i0];
+	if (frac > 0.0 && i0 > 0)
+		focus += frac * (sweepHistory_[i0 - 1] - sweepHistory_[i0]);
+
+	if (scanData_.empty() || contrast > scanMaxContrast_) {
+		scanMaxContrast_ = contrast;
+		scanMaxIndex_ = scanData_.size();
+		std::copy(prevAverage_, prevAverage_ + 3, oldSceneAverage_);
+	}
+	if (contrast < scanMinContrast_)
+		scanMinContrast_ = contrast;
+	scanData_.emplace_back(ScanRecord{ focus, contrast, 0.0, 0.0 });
+
+	/* At a limit, keep sampling until the in-flight frames have arrived. */
+	bool atLimit = (scanStep_ >= 0.0) ? ftarget_ >= rg.focusMax
+					  : ftarget_ <= rg.focusMin;
+	if (atLimit)
+		sweepTail_++;
+	bool limitDone = atLimit && sweepTail_ > static_cast<unsigned>(std::ceil(lat));
+	/* Require two consecutive low samples, as single frames can be noisy. */
+	const size_t n = scanData_.size();
+	bool dropped = n >= 2 &&
+		       scanData_[n - 1].contrast < sp.contrastRatio * scanMaxContrast_ &&
+		       scanData_[n - 2].contrast < sp.contrastRatio * scanMaxContrast_;
+
+	if (dropped || limitDone) {
+		if (scanState_ == ScanState::Sweep1 &&
+		    scanData_[0].contrast >= sp.contrastRatio * scanMaxContrast_) {
+			/* Peak not bracketed: sweep back the other way. */
+			LOG(RPiAf, Debug) << "Sweep: reverse";
+			scanStep_ = -scanStep_;
+			scanState_ = ScanState::Sweep2;
+			scanData_.clear();
+			scanMaxContrast_ = 0.0;
+			scanMaxIndex_ = 0;
+			sweepTail_ = 0;
+			ftarget_ = std::clamp(ftarget_ + scanStep_, rg.focusMin, rg.focusMax);
+		} else {
+			ftarget_ = std::clamp(fitSweepPeak(), rg.focusMin, rg.focusMax);
+			scanState_ = ScanState::Settle;
+			stepCount_ = sp.stepFrames;
+			scanData_.clear();
+		}
+		return;
+	}
+
+	ftarget_ = std::clamp(ftarget_ + scanStep_, rg.focusMin, rg.focusMax);
+	stepCount_ = 0;
 }
 
 void Af::doScan(double contrast, double phase, double conf)
@@ -668,10 +855,12 @@ void Af::doAF(double contrast, double phase, double conf)
 		 * [A coarse or fine scan can be abandoned if two PDAF samples
 		 * allow direct interpolation of the zero-phase lens position.]
 		 */
+		double c = normaliseContrast(contrast);
+
 		if (stepCount_ > 0)
 			stepCount_--;
 		else if (scanState_ == ScanState::Settle) {
-			if (prevContrast_ >= cfg_.speeds[speed_].contrastRatio * scanMaxContrast_ &&
+			if (c >= cfg_.speeds[speed_].contrastRatio * scanMaxContrast_ &&
 			    scanMinContrast_ <= cfg_.speeds[speed_].contrastRatio * scanMaxContrast_)
 				reportState_ = AfState::Focused;
 			else
@@ -685,12 +874,14 @@ void Af::doAF(double contrast, double phase, double conf)
 			sceneChangeCount_ = 0;
 			oldSceneContrast_ = std::max(scanMaxContrast_, prevContrast_);
 			scanData_.clear();
+		} else if (scanState_ == ScanState::Sweep1 || scanState_ == ScanState::Sweep2) {
+			doSweep(c);
 		} else if (conf >= cfg_.confThresh && earlyTerminationByPhase(phase)) {
 			std::copy(prevAverage_, prevAverage_ + 3, oldSceneAverage_);
 			scanState_ = ScanState::Settle;
 			stepCount_ = (mode_ == AfModeContinuous) ? 0 : cfg_.speeds[speed_].stepFrames;
 		} else
-			doScan(contrast, phase, conf);
+			doScan(c, phase, conf);
 	}
 }
 
@@ -762,9 +953,20 @@ void Af::startProgrammedScan()
 		scanStep_ = -cfg_.speeds[speed_].stepCoarse;
 		scanState_ = ScanState::Coarse1;
 	}
+	if (cfg_.speeds[speed_].sweepStep > 0.0) {
+		/* Lens must follow ftarget_ exactly, so never exceed maxSlew. */
+		double step = std::min(cfg_.speeds[speed_].sweepStep,
+				       cfg_.speeds[speed_].maxSlew);
+		scanStep_ = std::copysign(step, scanStep_);
+		scanState_ = (scanState_ == ScanState::Coarse1) ? ScanState::Sweep1
+								: ScanState::Sweep2;
+		sweepHistory_.clear();
+		sweepTail_ = 0;
+	}
 	scanMaxContrast_ = 0.0;
 	scanMinContrast_ = 1.0e9;
 	scanMaxIndex_ = 0;
+	scanRefLuma_ = 0.0;
 	scanData_.clear();
 	stepCount_ = cfg_.speeds[speed_].stepFrames;
 	reportState_ = AfState::Scanning;

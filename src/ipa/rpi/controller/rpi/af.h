@@ -6,6 +6,8 @@
  */
 #pragma once
 
+#include <deque>
+
 #include "../af_algorithm.h"
 #include "../af_status.h"
 #include "../pdaf_data.h"
@@ -78,6 +80,8 @@ private:
 		Coarse1,
 		Coarse2,
 		Fine,
+		Sweep1,
+		Sweep2,
 		Settle
 	};
 
@@ -102,6 +106,7 @@ private:
 		uint32_t pdafFrames;		/* number of iterations when triggered */
 		uint32_t dropoutFrames;		/* number of non-PDAF frames to switch to CDAF */
 		uint32_t stepFrames;		/* frames to skip in between steps of a scan */
+		double sweepStep;		/* dioptres per frame for continuous sweep; 0 = stepped scan */
 
 		SpeedDependentParams();
 		void read(const libcamera::ValueNode &params);
@@ -116,6 +121,9 @@ private:
 		uint32_t skipFrames;	       	/* frames to skip at start or modeswitch */
 		bool checkForIR;                /* Set this if PDAF is unreliable in IR light */
 		bool scanFromCurrent;		/* Triggered CDAF scans start from current lens position */
+		bool gaussianPeak;		/* Fit the contrast peak in the log domain (Gaussian) */
+		double lumaNormExp;		/* Normalise scan contrast by (Yref/Y)^exp; 0 = off */
+		double lensLatencyFrames;	/* Frames between lens position and CDAF stats (sweep) */
 		libcamera::ipa::Pwl map;       	/* converts dioptres -> lens driver position */
 
 		CfgParams();
@@ -148,7 +156,10 @@ private:
 	void doPDAF(double phase, double conf);
 	bool earlyTerminationByPhase(double phase);
 	double findPeak(unsigned index) const;
+	double fitSweepPeak() const;
+	double normaliseContrast(double contrast);
 	void doScan(double contrast, double phase, double conf);
+	void doSweep(double contrast);
 	void doAF(double contrast, double phase, double conf);
 	void updateLensPosition();
 	void startAF();
@@ -181,6 +192,9 @@ private:
 	unsigned scanMaxIndex_;
 	double scanMaxContrast_, scanMinContrast_, scanStep_;
 	std::vector<ScanRecord> scanData_;
+	std::deque<double> sweepHistory_;
+	unsigned sweepTail_;
+	double scanRefLuma_;
 	AfState reportState_;
 };
 
