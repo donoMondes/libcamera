@@ -39,6 +39,14 @@ public:
 
 	/* Most recently commanded f-number, if any. */
 	virtual std::optional<double> getTargetAperture() const = 0;
+
+	/*
+	 * False for an iris the camera cannot drive (aperture ring, lens that
+	 * only reports its aperture): rpi::Aperture is then information only,
+	 * nothing is sent to the lens driver and the AGC cannot choose the
+	 * aperture.
+	 */
+	virtual bool isControllable() const = 0;
 };
 
 } /* namespace RPiController */

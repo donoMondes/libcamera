@@ -8,6 +8,7 @@
 #include "agc_channel.h"
 
 #include <algorithm>
+#include <cmath>
 #include <tuple>
 
 #include <libcamera/base/log.h>
@@ -75,6 +76,17 @@ int AgcExposureMode::read(const libcamera::ValueNode &params)
 	if (!value)
 		return -EINVAL;
 	gain = std::move(*value);
+
+	/* Optional: f-number per stage for automatic aperture, 0 = wide open. */
+	if (params.contains("aperture")) {
+		value = params["aperture"].get<std::vector<double>>();
+		if (!value || value->size() != gain.size()) {
+			LOG(RPiAgc, Error)
+				<< "AgcExposureMode: expect one aperture entry per stage";
+			return -EINVAL;
+		}
+		aperture = std::move(*value);
+	}
 
 	if (exposureTime.size() < 2 || gain.size() < 2) {
 		LOG(RPiAgc, Error)
@@ -275,6 +287,8 @@ AgcChannel::AgcChannel()
 	  frameCount_(0), lockCount_(0),
 	  lastTargetExposure_(0s), ev_(1.0), flickerPeriod_(0s),
 	  maxExposureTime_(0s), apertureFactor_(1.0), apertureKnown_(false),
+	  apertureAuto_(false), irisControllable_(false), apertureMin_(0.0),
+	  apertureMax_(0.0), lastApertureStep_(-1),
 	  fixedExposureTime_(0s), fixedGain_(0.0)
 {
 	/* Set AWB default values in case early frames have no updates in metadata. */
@@ -325,6 +339,13 @@ int AgcChannel::read(const libcamera::ValueNode &params,
 void AgcChannel::disableAutoExposure()
 {
 	fixedExposureTime_ = status_.exposureTime;
+}
+
+void AgcChannel::setApertureAuto(bool apertureAuto)
+{
+	apertureAuto_ = apertureAuto;
+	if (!apertureAuto)
+		lastApertureStep_ = -1;
 }
 
 void AgcChannel::enableAutoExposure()
@@ -623,7 +644,14 @@ void AgcChannel::fetchApertureStatus(Metadata *imageMetadata, double &frameFacto
 	frameFactor = apertureFactor_;
 
 	IrisStatus irisStatus;
-	if (imageMetadata->get("iris.status", irisStatus) || !irisStatus.targetAperture)
+	if (imageMetadata->get("iris.status", irisStatus)) {
+		irisControllable_ = false;
+		return;
+	}
+	irisControllable_ = irisStatus.controllable;
+	apertureMin_ = irisStatus.minAperture;
+	apertureMax_ = irisStatus.maxAperture;
+	if (!irisStatus.targetAperture)
 		return;
 
 	double target = *irisStatus.targetAperture;
@@ -796,7 +824,8 @@ void AgcChannel::computeGain(StatisticsPtr &statistics, Metadata *imageMetadata,
 
 void AgcChannel::computeTargetExposure(double gain)
 {
-	if (status_.fixedExposureTime && status_.fixedGain) {
+	const bool autoAperture = apertureAutoActive();
+	if (status_.fixedExposureTime && status_.fixedGain && !autoAperture) {
 		target_.totalExposure =
 			status_.fixedExposureTime * status_.fixedGain / apertureFactor_;
 	} else {
@@ -812,7 +841,9 @@ void AgcChannel::computeTargetExposure(double gain)
 		maxExposureTime = limitExposureTime(maxExposureTime);
 		double maxGain = status_.fixedGain ? status_.fixedGain : exposureMode_->gain.back();
 		maxGain = limitGain(maxGain);
-		Duration maxTotalExposure = maxExposureTime * maxGain / apertureFactor_;
+		/* With an automatic aperture, the most light comes wide open. */
+		double maxFactor = autoAperture ? apertureMin_ * apertureMin_ : apertureFactor_;
+		Duration maxTotalExposure = maxExposureTime * maxGain / maxFactor;
 		target_.totalExposure = std::min(target_.totalExposure, maxTotalExposure);
 	}
 	LOG(RPiAgc, Debug) << "Target totalExposure " << target_.totalExposure;
@@ -912,44 +943,145 @@ void AgcChannel::filterExposure()
 	LOG(RPiAgc, Debug) << "After filtering, totalExposure " << filtered_.totalExposure;
 }
 
+bool AgcChannel::apertureAutoActive() const
+{
+	return apertureAuto_ && irisControllable_ && apertureMin_ > 0.0 &&
+	       apertureMax_ >= apertureMin_;
+}
+
+/* f-number of a stage of the exposure profile, clamped to the lens range. */
+double AgcChannel::stageAperture(unsigned int stage) const
+{
+	double aperture;
+	if (stage < exposureMode_->aperture.size())
+		aperture = exposureMode_->aperture[stage];
+	else
+		aperture = stage == 0 ? apertureMax_ : 0.0;
+	if (aperture <= 0.0)
+		aperture = apertureMin_;
+	return std::clamp(aperture, apertureMin_, apertureMax_);
+}
+
+/*
+ * Round to the nearest 1/3 stop from the widest aperture, with hysteresis so
+ * that the iris does not hunt between two steps: the step only changes once
+ * the wanted aperture is 3/4 of a step away from the current one.
+ */
+double AgcChannel::quantiseAperture(double aperture)
+{
+	constexpr double hysteresis = 0.25;
+	const double stepsMax = std::floor(6.0 * std::log2(apertureMax_ / apertureMin_) + 1e-6);
+	double steps = std::clamp(6.0 * std::log2(aperture / apertureMin_), 0.0, stepsMax);
+
+	int step;
+	if (lastApertureStep_ >= 0 && std::abs(steps - lastApertureStep_) < 0.5 + hysteresis)
+		step = lastApertureStep_;
+	else
+		step = static_cast<int>(std::lround(steps));
+	lastApertureStep_ = step;
+
+	return std::min(apertureMin_ * std::exp2(step / 6.0), apertureMax_);
+}
+
 void AgcChannel::divideUpExposure()
 {
 	/*
-	 * Sending the fixed exposure time/gain cases through the same code may
-	 * seem unnecessary, but it will make more sense when extend this to
-	 * cover variable aperture.
+	 * Everything is done in effective exposure, exposureTime * gain / N^2,
+	 * so that the aperture is a third variable alongside exposure time and
+	 * gain. When the aperture is not automatic, N is the commanded one and
+	 * this is exactly the historical exposure time / gain split.
 	 */
-	/* Convert effective exposure to what the sensor needs at this aperture. */
-	Duration exposureValue = filtered_.totalExposureNoDG * apertureFactor_;
-	Duration exposureTime;
-	double gain;
-	exposureTime = status_.fixedExposureTime ? status_.fixedExposureTime
-						 : exposureMode_->exposureTime[0];
+	const bool autoAperture = apertureAutoActive();
+	if (!autoAperture)
+		lastApertureStep_ = -1;
+	const Duration exposureValue = filtered_.totalExposureNoDG;
+	auto reach = [](Duration t, double g, double n) { return t * g / (n * n); };
+
+	enum class Var { None, ExposureTime, Aperture, Gain } active = Var::None;
+	Duration exposureTime = status_.fixedExposureTime ? status_.fixedExposureTime
+							   : exposureMode_->exposureTime[0];
 	exposureTime = limitExposureTime(exposureTime);
-	gain = status_.fixedGain != 0.0 ? status_.fixedGain
+	double gain = status_.fixedGain != 0.0 ? status_.fixedGain
 		: exposureMode_->gain[0];
 	gain = limitGain(gain);
-	if (exposureTime * gain < exposureValue) {
+	double aperture = autoAperture ? stageAperture(0) : std::sqrt(apertureFactor_);
+
+	if (autoAperture && status_.fixedExposureTime) {
+		/*
+		 * Shutter priority (or manual exposure time and gain): the
+		 * aperture comes first, and the gain only rises once the lens is
+		 * wide open, as on a classic camera.
+		 */
+		aperture = std::clamp(std::sqrt(exposureTime * gain / exposureValue),
+				      apertureMin_, apertureMax_);
+		active = Var::Aperture;
+		if (status_.fixedGain == 0.0 && reach(exposureTime, gain, aperture) < exposureValue) {
+			for (unsigned int stage = 1; stage < exposureMode_->gain.size(); stage++) {
+				if (reach(exposureTime, exposureMode_->gain[stage], aperture) >= exposureValue) {
+					gain = exposureValue * aperture * aperture / exposureTime;
+					active = Var::Gain;
+					break;
+				}
+				gain = limitGain(exposureMode_->gain[stage]);
+			}
+		}
+	} else if (autoAperture && reach(exposureTime, gain, aperture) > exposureValue) {
+		/* Brighter than the first stage: stop down further if the lens allows. */
+		aperture = std::clamp(std::sqrt(exposureTime * gain / exposureValue),
+				      aperture, apertureMax_);
+		active = Var::Aperture;
+	} else if (reach(exposureTime, gain, aperture) < exposureValue) {
+		/* Within each stage: exposure time first, then aperture, then gain. */
 		for (unsigned int stage = 1;
 		     stage < exposureMode_->gain.size(); stage++) {
 			if (!status_.fixedExposureTime) {
 				Duration stageExposureTime =
 					limitExposureTime(exposureMode_->exposureTime[stage]);
-				if (stageExposureTime * gain >= exposureValue) {
-					exposureTime = exposureValue / gain;
+				if (reach(stageExposureTime, gain, aperture) >= exposureValue) {
+					exposureTime = exposureValue * aperture * aperture / gain;
+					active = Var::ExposureTime;
 					break;
 				}
 				exposureTime = stageExposureTime;
 			}
+			if (autoAperture) {
+				double stageAp = stageAperture(stage);
+				if (reach(exposureTime, gain, stageAp) >= exposureValue) {
+					aperture = std::sqrt(exposureTime * gain / exposureValue);
+					active = Var::Aperture;
+					break;
+				}
+				aperture = stageAp;
+			}
 			if (status_.fixedGain == 0.0) {
-				if (exposureMode_->gain[stage] * exposureTime >= exposureValue) {
-					gain = exposureValue / exposureTime;
+				if (reach(exposureTime, exposureMode_->gain[stage], aperture) >= exposureValue) {
+					gain = exposureValue * aperture * aperture / exposureTime;
+					active = Var::Gain;
 					break;
 				}
 				gain = exposureMode_->gain[stage];
 				gain = limitGain(gain);
 			}
 		}
+	}
+
+	if (autoAperture) {
+		/* The iris moves in 1/3 stops: absorb the rounding elsewhere. */
+		aperture = quantiseAperture(aperture);
+		if (active == Var::Aperture)
+			active = !status_.fixedExposureTime ? Var::ExposureTime
+				 : status_.fixedGain == 0.0 ? Var::Gain
+							    : Var::None;
+		if (active == Var::ExposureTime)
+			exposureTime = limitExposureTime(exposureValue * aperture * aperture / gain);
+		else if (active == Var::Gain)
+			gain = limitGain(exposureValue * aperture * aperture / exposureTime);
+
+		/* This is the aperture the IPA will now command. */
+		apertureFactor_ = aperture * aperture;
+		status_.aperture = aperture;
+	} else {
+		status_.aperture = 0.0;
 	}
 
 	/*
@@ -987,7 +1119,8 @@ void AgcChannel::divideUpExposure()
 	LOG(RPiAgc, Debug) << "DivideUpExposure: total " << filtered_.totalExposure
 			   << " no dg " << filtered_.totalExposureNoDG;
 	LOG(RPiAgc, Debug) << "DivideUpExposure: exp " << exposureTime
-			   << " ag " << gain << " dg " << digitalGain;
+			   << " ag " << gain << " dg " << digitalGain
+			   << (autoAperture ? " f/" + std::to_string(status_.aperture) : "");
 }
 
 void AgcChannel::writeAndFinish(Metadata *imageMetadata, bool desaturate)

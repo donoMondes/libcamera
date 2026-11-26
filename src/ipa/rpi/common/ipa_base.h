@@ -102,6 +102,7 @@ private:
 	void fillSyncParams(const PrepareParams &params, unsigned int ipaContext);
 	void reportMetadata(unsigned int ipaContext);
 	void applyFrameDurations(utils::Duration minFrameDuration, utils::Duration maxFrameDuration);
+	void sendIrisCommand(int32_t hwValue);
 	void applyAGC(struct AgcStatus *agcStatus, ControlList &ctrls,
 		      utils::Duration frameDurationOffset = utils::Duration(0));
 
@@ -109,6 +110,7 @@ private:
 
 	bool lensPresent_;
 	bool irisPresent_;
+	bool apertureAuto_;
 	bool monoSensor_;
 
 	std::array<RPiController::Metadata, numMetadataContexts> rpiMetadata_;

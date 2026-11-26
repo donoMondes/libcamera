@@ -172,6 +172,7 @@ int32_t IpaBase::init(const IPASettings &settings, const InitParams &params, Ini
 
 	lensPresent_ = params.lensPresent;
 	irisPresent_ = false;
+	apertureAuto_ = false;
 
 	controller_.initialise();
 	helper_->setHwConfig(controller_.getHardwareConfig());
@@ -222,11 +223,28 @@ int32_t IpaBase::configure(const IPACameraSensorInfo &sensorInfo, const ConfigPa
 	}
 
 	/* An iris needs both the lens driver control and an "rpi.iris" tuning block. */
-	irisPresent_ = lensPresent_ &&
-		       lensCtrls_.find(V4L2_CID_IRIS_ABSOLUTE) != lensCtrls_.end() &&
-		       controller_.getAlgorithm("iris");
-	if (lensPresent_ && !irisPresent_)
-		LOG(IPARPI, Debug) << "No iris control (driver or rpi.iris tuning missing)";
+	/*
+	 * An iris needs an "rpi.iris" tuning block. A controllable one also
+	 * needs the lens driver control; one that is only reported (aperture
+	 * ring, information-only lens) does not.
+	 */
+	{
+		RPiController::IrisAlgorithm *iris =
+			dynamic_cast<RPiController::IrisAlgorithm *>(controller_.getAlgorithm("iris"));
+		irisPresent_ = iris &&
+			       (!iris->isControllable() ||
+				(lensPresent_ &&
+				 lensCtrls_.find(V4L2_CID_IRIS_ABSOLUTE) != lensCtrls_.end()));
+		if (iris && !irisPresent_)
+			LOG(IPARPI, Warning) << "rpi.iris tuning but no iris control in the lens driver";
+		if (!irisPresent_ && apertureAuto_) {
+			apertureAuto_ = false;
+			RPiController::AgcAlgorithm *agc =
+				dynamic_cast<RPiController::AgcAlgorithm *>(controller_.getAlgorithm("agc"));
+			if (agc)
+				agc->setApertureAuto(false);
+		}
+	}
 
 	/* Setup a metadata ControlList to output metadata. */
 	libcameraMetadata_ = ControlList(controls::controls);
@@ -317,6 +335,13 @@ int32_t IpaBase::configure(const IPACameraSensorInfo &sensorInfo, const ConfigPa
 		ctrlMap[&controls::rpi::Aperture] =
 			ControlInfo(static_cast<float>(min), static_cast<float>(max),
 				    static_cast<float>(iris->getDefaultAperture()));
+
+		/* Automatic aperture only for an iris the camera drives. */
+		std::vector<ControlValue> modes = { ControlValue(controls::rpi::ApertureModeManual) };
+		if (iris->isControllable())
+			modes.insert(modes.begin(), ControlValue(controls::rpi::ApertureModeAuto));
+		ctrlMap[&controls::rpi::ApertureMode] =
+			ControlInfo(modes, ControlValue(controls::rpi::ApertureModeManual));
 	}
 
 	result->controlInfo = ControlInfoMap(std::move(ctrlMap), controls::controls);
@@ -594,6 +619,16 @@ void IpaBase::processStats(const ProcessParams &params)
 		applyAGC(&agcStatus, ctrls, offset);
 		rpiMetadata.set("agc.status", agcStatus);
 		setDelayedControls.emit(ctrls, params.ipaContext);
+
+		/* Automatic aperture: the AGC has chosen it, drive the iris. */
+		if (apertureAuto_ && agcStatus.aperture > 0.0) {
+			RPiController::IrisAlgorithm *iris =
+				dynamic_cast<RPiController::IrisAlgorithm *>(controller_.getAlgorithm("iris"));
+			std::optional<int32_t> hw = iris ? iris->setAperture(agcStatus.aperture)
+							 : std::nullopt;
+			if (hw)
+				sendIrisCommand(*hw);
+		}
 		setCameraTimeoutValue();
 	}
 
@@ -860,6 +895,39 @@ void IpaBase::applyControls(const ControlList &controls)
 					   << " not recognised";
 		} else if (af)
 			af->setMode(mode->second);
+	}
+
+	/*
+	 * The aperture mode decides whether an Aperture control in the same
+	 * request is honoured, so handle it first too.
+	 */
+	if (controls.contains(controls::rpi::APERTURE_MODE)) {
+		RPiController::IrisAlgorithm *iris =
+			dynamic_cast<RPiController::IrisAlgorithm *>(controller_.getAlgorithm("iris"));
+		RPiController::AgcAlgorithm *agc =
+			dynamic_cast<RPiController::AgcAlgorithm *>(controller_.getAlgorithm("agc"));
+		bool wantAuto = controls.get(controls::rpi::APERTURE_MODE).get<int32_t>() ==
+				controls::rpi::ApertureModeAuto;
+
+		if (wantAuto && !(irisPresent_ && iris && iris->isControllable() && agc)) {
+			LOG(IPARPI, Warning)
+				<< "Automatic aperture needs a controllable iris - staying manual";
+			wantAuto = false;
+		}
+
+		if (wantAuto && !iris->getTargetAperture()) {
+			/* The AGC needs a known starting point. */
+			std::optional<int32_t> hw = iris->setAperture(iris->getDefaultAperture());
+			if (hw)
+				sendIrisCommand(*hw);
+		}
+
+		apertureAuto_ = wantAuto;
+		if (agc)
+			agc->setApertureAuto(wantAuto);
+		libcameraMetadata_.set(controls::rpi::ApertureMode,
+				       wantAuto ? controls::rpi::ApertureModeAuto
+						: controls::rpi::ApertureModeManual);
 	}
 
 	/*
@@ -1475,15 +1543,23 @@ void IpaBase::applyControls(const ControlList &controls)
 				break;
 			}
 
-			std::optional<int32_t> hw = iris->setAperture(ctrl.second.get<float>());
-			if (hw) {
-				const ControlInfo &info = lensCtrls_.find(V4L2_CID_IRIS_ABSOLUTE)->second;
-				int32_t v = std::clamp(*hw, info.min().get<int32_t>(),
-						       info.max().get<int32_t>());
-				ControlList lensCtrls(lensCtrls_);
-				lensCtrls.set(V4L2_CID_IRIS_ABSOLUTE, v);
-				setLensControls.emit(lensCtrls);
+			if (apertureAuto_) {
+				LOG(IPARPI, Debug) << "APERTURE ignored - aperture is automatic";
+				break;
 			}
+
+			/*
+			 * For an iris the camera cannot drive, this only tells the
+			 * AGC, lux and metadata which aperture the lens is at.
+			 */
+			std::optional<int32_t> hw = iris->setAperture(ctrl.second.get<float>());
+			if (hw && iris->isControllable())
+				sendIrisCommand(*hw);
+			break;
+		}
+
+		case controls::rpi::APERTURE_MODE: {
+			/* We handled this one above. */
 			break;
 		}
 
@@ -1640,6 +1716,8 @@ void IpaBase::fillDeviceStatus(const ControlList &sensorControls, unsigned int i
 		IrisStatus irisStatus;
 		irisStatus.aperture = iris->advanceFrame();
 		irisStatus.targetAperture = iris->getTargetAperture();
+		irisStatus.controllable = iris->isControllable();
+		iris->getApertureLimits(irisStatus.minAperture, irisStatus.maxAperture);
 		deviceStatus.aperture = irisStatus.aperture;
 		rpiMetadata_[ipaContext].set("iris.status", irisStatus);
 	}
@@ -1908,6 +1986,19 @@ void IpaBase::applyFrameDurations(Duration minFrameDuration, Duration maxFrameDu
 		LOG(IPARPI, Debug) << "setting sync frame duration to  " << duration;
 		sync->setFrameDuration(duration);
 	}
+}
+
+void IpaBase::sendIrisCommand(int32_t hwValue)
+{
+	auto it = lensCtrls_.find(V4L2_CID_IRIS_ABSOLUTE);
+	if (it == lensCtrls_.end())
+		return;
+
+	int32_t v = std::clamp(hwValue, it->second.min().get<int32_t>(),
+			       it->second.max().get<int32_t>());
+	ControlList lensCtrls(lensCtrls_);
+	lensCtrls.set(V4L2_CID_IRIS_ABSOLUTE, v);
+	setLensControls.emit(lensCtrls);
 }
 
 void IpaBase::applyAGC(struct AgcStatus *agcStatus, ControlList &ctrls, Duration frameDurationOffset)

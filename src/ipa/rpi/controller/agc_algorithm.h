@@ -37,6 +37,10 @@ public:
 	virtual void disableAutoGain() = 0;
 	virtual bool autoGainEnabled() const = 0;
 	virtual void setActiveChannels(const std::vector<unsigned int> &activeChannels) = 0;
+	/* Let the AGC choose the aperture (needs a controllable iris). */
+	virtual void setApertureAuto([[maybe_unused]] bool apertureAuto)
+	{
+	}
 };
 
 } /* namespace RPiController */

@@ -358,4 +358,36 @@ controls:
 
         Reported in the metadata as the shift used for the frame.
       size: [2]
+
+  - ApertureMode:
+      type: int32_t
+      direction: inout
+      description: |
+        Whether the lens aperture is chosen by the AGC or set by the
+        application through the Aperture control.
+
+        Combined with ExposureTimeMode and AnalogueGainMode, this gives the
+        classic exposure programs: everything automatic (P), automatic
+        aperture with a manual exposure time (S) or a manual gain (ISO
+        priority), manual aperture with automatic exposure (A), or all three
+        manual (M).
+
+        In automatic mode the AGC follows the exposure mode's profile, whose
+        stages may carry an "aperture" entry, rounds the aperture to 1/3 stop
+        with some hysteresis, and absorbs the rounding into the exposure time
+        or gain. The Aperture metadata reports the aperture of each frame.
+
+        Automatic mode is only offered when the camera can drive the iris
+        (an "rpi.iris" tuning block that is not "controllable": false, and a
+        lens driver with V4L2_CID_IRIS_ABSOLUTE).
+
+        \sa Aperture
+
+      enum:
+        - name: Auto
+          value: 0
+          description: The AGC chooses the aperture.
+        - name: Manual
+          value: 1
+          description: The aperture is set with the Aperture control.
 ...

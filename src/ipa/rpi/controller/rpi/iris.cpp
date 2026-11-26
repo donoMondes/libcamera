@@ -10,6 +10,10 @@
  *   "delay_frames": frames between sending a command and the iris being at
  *                   the new position for the frame being processed (default 3)
  *   "default":      f-number reported as the control default (default: widest)
+ *   "controllable": false for an iris the camera cannot drive (aperture ring,
+ *                   lens that only reports its aperture). rpi::Aperture is
+ *                   then only information for the AGC, lux and metadata, and
+ *                   "map" just gives the f-number range. Default true.
  *
  * Nothing is assumed about the iris until the application first sets the
  * rpi::Aperture control, so a tuning file with "rpi.iris" behaves exactly as
@@ -31,7 +35,8 @@ LOG_DEFINE_CATEGORY(RPiIris)
 #define NAME "rpi.iris"
 
 Iris::Iris(Controller *controller)
-	: IrisAlgorithm(controller), delayFrames_(3), defaultAperture_(0.0)
+	: IrisAlgorithm(controller), delayFrames_(3), defaultAperture_(0.0),
+	  controllable_(true)
 {
 }
 
@@ -57,10 +62,13 @@ int Iris::read(const libcamera::ValueNode &params)
 	defaultAperture_ = map_.domain().clamp(
 		params["default"].get<double>(map_.domain().start));
 
+	controllable_ = params["controllable"].get<bool>(true);
+
 	history_.assign(delayFrames_ + 1, std::nullopt);
 
 	LOG(RPiIris, Debug) << "f/" << map_.domain().start << " - f/"
-			    << map_.domain().end << ", delay " << delayFrames_;
+			    << map_.domain().end << ", delay " << delayFrames_
+			    << (controllable_ ? "" : ", not controllable");
 	return 0;
 }
 
@@ -99,6 +107,11 @@ std::optional<double> Iris::advanceFrame()
 std::optional<double> Iris::getTargetAperture() const
 {
 	return target_;
+}
+
+bool Iris::isControllable() const
+{
+	return controllable_;
 }
 
 /* Register algorithm with the system. */

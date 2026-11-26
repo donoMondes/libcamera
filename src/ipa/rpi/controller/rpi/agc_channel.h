@@ -32,6 +32,12 @@ struct AgcMeteringMode {
 struct AgcExposureMode {
 	std::vector<libcamera::utils::Duration> exposureTime;
 	std::vector<double> gain;
+	/*
+	 * Optional f-number per stage, used only when the aperture is
+	 * automatic; 0 means wide open. Empty: smallest opening at stage 0,
+	 * wide open from stage 1.
+	 */
+	std::vector<double> aperture;
 	int read(const libcamera::ValueNode &params);
 };
 
@@ -97,6 +103,7 @@ public:
 	void setMeteringMode(std::string const &meteringModeName);
 	void setExposureMode(std::string const &exposureModeName);
 	void setConstraintMode(std::string const &contraintModeName);
+	void setApertureAuto(bool apertureAuto);
 	void enableAutoExposure();
 	void disableAutoExposure();
 	bool autoExposureEnabled() const;
@@ -122,6 +129,9 @@ private:
 	bool applyChannelConstraints(const AgcChannelTotalExposures &channelTotalExposures);
 	bool applyDigitalGain(double gain, double targetY, bool channelBound);
 	void divideUpExposure();
+	bool apertureAutoActive() const;
+	double stageAperture(unsigned int stage) const;
+	double quantiseAperture(double aperture);
 	void writeAndFinish(Metadata *imageMetadata, bool desaturate);
 	libcamera::utils::Duration limitExposureTime(libcamera::utils::Duration exposureTime);
 	double limitGain(double gain) const;
@@ -162,6 +172,12 @@ private:
 	 */
 	double apertureFactor_;
 	bool apertureKnown_;
+	/* Automatic aperture (patch B): requested, and what the iris allows. */
+	bool apertureAuto_;
+	bool irisControllable_;
+	double apertureMin_;
+	double apertureMax_;
+	int lastApertureStep_; /* 1/3-stop steps from apertureMin_, -1 = none */
 	libcamera::utils::Duration fixedExposureTime_;
 	double fixedGain_;
 };

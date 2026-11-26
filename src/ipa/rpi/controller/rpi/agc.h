@@ -50,6 +50,7 @@ public:
 	void prepare(Metadata *imageMetadata) override;
 	void process(StatisticsPtr &stats, Metadata *imageMetadata) override;
 	void setActiveChannels(const std::vector<unsigned int> &activeChannels) override;
+	void setApertureAuto(bool apertureAuto) override;
 
 private:
 	int checkChannel(unsigned int channel) const;

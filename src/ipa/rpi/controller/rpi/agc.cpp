@@ -210,6 +210,15 @@ void Agc::setExposureMode(std::string const &exposureModeName)
 		data.channel.setExposureMode(exposureModeName);
 }
 
+void Agc::setApertureAuto(bool apertureAuto)
+{
+	LOG(RPiAgc, Debug) << "setApertureAuto " << apertureAuto;
+
+	/* The iris is shared by all channels. */
+	for (auto &data : channelData_)
+		data.channel.setApertureAuto(apertureAuto);
+}
+
 void Agc::setConstraintMode(std::string const &constraintModeName)
 {
 	LOG(RPiAgc, Debug) << "setConstraintMode " << constraintModeName;

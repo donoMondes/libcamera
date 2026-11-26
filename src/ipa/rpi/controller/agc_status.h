@@ -41,6 +41,8 @@ struct AgcStatus {
 	double fixedGain;
 	unsigned int channel;
 	HdrStatus hdr;
+	/* f-number chosen by the AGC when the aperture is automatic, 0 otherwise */
+	double aperture = 0.0;
 };
 
 struct AgcPrepareStatus {

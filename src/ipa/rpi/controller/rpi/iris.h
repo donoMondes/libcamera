@@ -26,11 +26,13 @@ public:
 	double getDefaultAperture() const override;
 	std::optional<double> advanceFrame() override;
 	std::optional<double> getTargetAperture() const override;
+	bool isControllable() const override;
 
 private:
 	libcamera::ipa::Pwl map_;	/* f-number -> lens driver value */
 	unsigned int delayFrames_;	/* frames before a command takes effect */
 	double defaultAperture_;
+	bool controllable_;
 	std::optional<double> target_;
 	std::deque<std::optional<double>> history_;
 };

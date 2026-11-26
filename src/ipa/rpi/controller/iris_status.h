@@ -17,4 +17,9 @@ struct IrisStatus {
 	std::optional<double> aperture;
 	/* f-number most recently commanded (what future frames will get) */
 	std::optional<double> targetAperture;
+	/* whether the camera can drive the iris (needed for automatic aperture) */
+	bool controllable = true;
+	/* f-number range of the lens (widest, smallest opening) */
+	double minAperture = 0.0;
+	double maxAperture = 0.0;
 };
