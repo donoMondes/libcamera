@@ -69,6 +69,8 @@ Af::CfgParams::CfgParams()
 	  gaussianPeak(false),
 	  lumaNormExp(0.0),
 	  lensLatencyFrames(2.0),
+	  floatingRegions(false),
+	  floatingWaitFrames(6),
 	  map()
 {
 }
@@ -163,6 +165,10 @@ int Af::CfgParams::read(const libcamera::ValueNode &params)
 		readNumber<double>(lumaNormExp, params, "luma_norm_exp");
 	if (params.contains("lens_latency_frames"))
 		readNumber<double>(lensLatencyFrames, params, "lens_latency_frames");
+	if (params.contains("floating_regions"))
+		readNumber<bool>(floatingRegions, params, "floating_regions");
+	if (params.contains("floating_wait_frames"))
+		readNumber<uint32_t>(floatingWaitFrames, params, "floating_wait_frames");
 
 	if (params.contains("map"))
 		map = params["map"].get<ipa::Pwl>(ipa::Pwl{});
@@ -189,6 +195,8 @@ void Af::CfgParams::initialise()
 /* Af Algorithm class */
 
 static constexpr unsigned MaxWindows = 10;
+/* Floating statistics regions 1 to 3 are available for AF windows. */
+static constexpr unsigned MaxStatsWindows = 3;
 
 Af::Af(Controller *controller)
 	: AfAlgorithm(controller),
@@ -203,6 +211,8 @@ Af::Af(Controller *controller)
 	  phaseWeights_(),
 	  contrastWeights_(),
 	  awbWeights_(),
+	  statsWindows_(),
+	  windowsId_(1),
 	  scanState_(ScanState::Idle),
 	  initted_(false),
 	  irFlag_(false),
@@ -225,6 +235,9 @@ Af::Af(Controller *controller)
 	  sweepHistory_(),
 	  sweepTail_(0),
 	  scanRefLuma_(0.0),
+	  windowsValid_(false),
+	  windowsTimedOut_(false),
+	  windowsWait_(0),
 	  reportState_(AfState::Idle)
 {
 	/*
@@ -274,6 +287,7 @@ void Af::switchMode(CameraMode const &cameraMode, [[maybe_unused]] Metadata *met
 			  << statsRegion_.width << ','
 			  << statsRegion_.height;
 	invalidateWeights();
+	updateStatsWindows();
 
 	if (scanState_ >= ScanState::Coarse1 && scanState_ < ScanState::Settle) {
 		/*
@@ -342,6 +356,71 @@ void Af::computeWeights(RegionWeights *wgts, unsigned rows, unsigned cols)
 			}
 		}
 	}
+}
+
+/*
+ * With "floating_regions", up to MaxStatsWindows AF windows are measured
+ * exactly by the platform's floating focus statistics instead of being
+ * approximated by the grid cells they overlap.
+ */
+void Af::updateStatsWindows()
+{
+	std::vector<libcamera::Rectangle> wins;
+
+	if (cfg_.floatingRegions && useWindows_ && !windows_.empty() &&
+	    windows_.size() <= MaxStatsWindows &&
+	    statsRegion_.width && statsRegion_.height) {
+		for (auto &w : windows_) {
+			libcamera::Rectangle r = w.boundedTo(statsRegion_);
+			if (r.width && r.height)
+				wins.push_back(r);
+		}
+	}
+
+	if (wins == statsWindows_)
+		return;
+
+	statsWindows_ = std::move(wins);
+	if (++windowsId_ == 0)
+		windowsId_ = 1;
+	windowsValid_ = false;
+	LOG(RPiAf, Debug) << "Stats windows " << windowsId_ << ": "
+			  << statsWindows_.size() << " exact window(s)";
+}
+
+std::vector<libcamera::Rectangle> Af::getStatsWindows(unsigned int &id) const
+{
+	id = windowsId_;
+	return statsWindows_;
+}
+
+/*
+ * Contrast of the AF windows from the floating focus regions, as an area
+ * weighted mean in grid cell units, like getContrast(). Fails unless the
+ * statistics were measured on the current windows.
+ */
+bool Af::getWindowsContrast(const Statistics &stats, double &contrast,
+			    std::vector<double> &fom) const
+{
+	const FocusRegions &regions = stats.focusRegions;
+
+	if (statsWindows_.empty() || stats.focusWindowsId != windowsId_ ||
+	    regions.numFloatingRegions() < statsWindows_.size() + 1)
+		return false;
+
+	double sumA = 0.0, sumAc = 0.0;
+	fom.clear();
+	for (unsigned i = 0; i < statsWindows_.size(); i++) {
+		const auto &r = regions.getFloating(i + 1);
+		if (!r.counted)
+			return false;
+		fom.push_back(static_cast<double>(r.val));
+		sumA += r.counted;
+		sumAc += static_cast<double>(r.val) * r.counted;
+	}
+
+	contrast = sumAc / sumA;
+	return true;
 }
 
 void Af::invalidateWeights()
@@ -990,11 +1069,30 @@ void Af::goIdle()
 
 void Af::prepare(Metadata *imageMetadata)
 {
-	/* Initialize for triggered scan or start of CAF mode */
-	if (scanState_ == ScanState::Trigger)
-		startAF();
+	/*
+	 * Initialize for triggered scan or start of CAF mode. When the AF
+	 * windows have just changed, wait (a few frames at most) for statistics
+	 * measured on them, so that the scan does not start on the old windows.
+	 */
+	bool waiting = false;
+	if (scanState_ == ScanState::Trigger) {
+		if (!statsWindows_.empty() && !windowsValid_ && !windowsTimedOut_ &&
+		    windowsWait_ < cfg_.floatingWaitFrames) {
+			windowsWait_++;
+			waiting = true;
+			LOG(RPiAf, Debug) << "Trigger waits for the windows' statistics";
+		} else {
+			if (windowsWait_ && !windowsValid_ && !statsWindows_.empty()) {
+				/* Don't wait again until exact statistics come back. */
+				windowsTimedOut_ = true;
+				LOG(RPiAf, Debug) << "No exact window statistics, using the grid";
+			}
+			windowsWait_ = 0;
+			startAF();
+		}
+	}
 
-	if (initted_) {
+	if (initted_ && !waiting) {
 		/* Get PDAF from the embedded metadata, and run AF algorithm core */
 		PdafRegions regions;
 		double phase = 0.0, conf = 0.0;
@@ -1037,10 +1135,18 @@ void Af::prepare(Metadata *imageMetadata)
 	imageMetadata->set("af.status", status);
 }
 
-void Af::process(StatisticsPtr &stats, [[maybe_unused]] Metadata *imageMetadata)
+void Af::process(StatisticsPtr &stats, Metadata *imageMetadata)
 {
-	(void)imageMetadata;
-	prevContrast_ = getContrast(stats->focusRegions);
+	std::vector<double> fom;
+	windowsValid_ = getWindowsContrast(*stats, prevContrast_, fom);
+	if (windowsValid_) {
+		windowsTimedOut_ = false;
+		AfWindowsStatus windowsStatus;
+		windowsStatus.fom = std::move(fom);
+		imageMetadata->set("af.windows.status", windowsStatus);
+	} else {
+		prevContrast_ = getContrast(stats->focusRegions);
+	}
 	irFlag_ = getAverageAndTestIr(stats->awbRegions, prevAverage_);
 }
 
@@ -1069,6 +1175,7 @@ void Af::setMetering(bool mode)
 	if (useWindows_ != mode) {
 		useWindows_ = mode;
 		invalidateWeights();
+		updateStatsWindows();
 	}
 }
 
@@ -1088,6 +1195,7 @@ void Af::setWindows(std::span<libcamera::Rectangle const> wins)
 
 	if (useWindows_)
 		invalidateWeights();
+	updateStatsWindows();
 }
 
 double Af::getDefaultLensPosition() const

@@ -62,6 +62,7 @@ public:
 	void setSpeed(AfSpeed speed) override;
 	void setMetering(bool use_windows) override;
 	void setWindows(std::span<libcamera::Rectangle const> wins) override;
+	std::vector<libcamera::Rectangle> getStatsWindows(unsigned int &id) const override;
 	void setMode(AfMode mode) override;
 	AfMode getMode() const override;
 	double getDefaultLensPosition() const override;
@@ -125,6 +126,8 @@ private:
 		bool gaussianPeak;		/* Fit the contrast peak in the log domain (Gaussian) */
 		double lumaNormExp;		/* Normalise scan contrast by (Yref/Y)^exp; 0 = off */
 		double lensLatencyFrames;	/* Frames between lens position and CDAF stats (sweep) */
+		bool floatingRegions;		/* Measure AF windows exactly with floating CDAF regions */
+		uint32_t floatingWaitFrames;	/* Max frames a trigger waits for the new windows' stats */
 		libcamera::ipa::Pwl map;       	/* converts dioptres -> lens driver position */
 
 		CfgParams();
@@ -153,6 +156,9 @@ private:
 	void invalidateWeights();
 	bool getPhase(PdafRegions const &regions, double &phase, double &conf);
 	double getContrast(const FocusRegions &focusStats);
+	bool getWindowsContrast(const Statistics &stats, double &contrast,
+				std::vector<double> &fom) const;
+	void updateStatsWindows();
 	bool getAverageAndTestIr(const RgbyRegions &awbStats, double rgb[3]);
 	void doPDAF(double phase, double conf);
 	bool earlyTerminationByPhase(double phase);
@@ -179,6 +185,8 @@ private:
 	RegionWeights phaseWeights_;
 	RegionWeights contrastWeights_;
 	RegionWeights awbWeights_;
+	std::vector<libcamera::Rectangle> statsWindows_;
+	unsigned int windowsId_;
 
 	/* Working state. */
 	ScanState scanState_;
@@ -196,6 +204,8 @@ private:
 	std::deque<double> sweepHistory_;
 	unsigned sweepTail_;
 	double scanRefLuma_;
+	bool windowsValid_, windowsTimedOut_;
+	unsigned windowsWait_;
 	AfState reportState_;
 };
 

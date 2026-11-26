@@ -456,4 +456,25 @@ controls:
         - name: FLog
           value: 2
           description: Fujifilm F-Log curve with F-Gamut (Rec.2020) primaries.
+
+  - FocusFoMWindows:
+      type: float
+      direction: out
+      description: |
+        Contrast (focus) figure of merit measured exactly in each AF window,
+        in the order of the AfWindows control, in the same units as FocusFoM
+        (the figure of merit of one cell of the focus statistics grid, so a
+        window covering one cell reads about the same as that cell).
+
+        It is reported when the tuning enables "floating_regions" in
+        "rpi.af", AfMetering is Windows and at most 3 windows are set, and
+        only for frames whose statistics were measured on the current
+        windows: a few frames after the windows change, the metadata is
+        missing until the Front End uses the new windows. The AF algorithm
+        uses the same figures, rather than the grid cells the windows
+        overlap.
+
+        \sa FocusFoM
+      size: [n]
+
 ...

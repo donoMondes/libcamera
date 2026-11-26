@@ -7,6 +7,7 @@
 #pragma once
 
 #include <optional>
+#include <vector>
 
 /*
  * The AF algorithm should post the following structure into the image's
@@ -32,4 +33,13 @@ struct AfStatus {
 	AfPauseState pauseState;
 	/* lensSetting should be sent to the lens driver, when valid */
 	std::optional<int> lensSetting;
+};
+
+/*
+ * Posted in "af.windows.status" by process() when the focus statistics
+ * measure the AF windows exactly: the figure of merit of each window, in the
+ * units of a focus statistics grid cell (comparable with FocusFoM).
+ */
+struct AfWindowsStatus {
+	std::vector<double> fom;
 };

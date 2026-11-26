@@ -71,6 +71,15 @@ struct Statistics {
 
 	/* Region based focus FoM. */
 	FocusRegions focusRegions;
+
+	/*
+	 * Optional floating focus regions: focusRegions floating region i + 1
+	 * measures AF window i exactly, its value normalised to the area of a
+	 * grid cell and its counted field giving the region area. They are only
+	 * valid when focusWindowsId matches the id returned with the windows by
+	 * AfAlgorithm::getStatsWindows(); 0 means no match.
+	 */
+	unsigned int focusWindowsId = 0;
 };
 
 using StatisticsPtr = std::shared_ptr<Statistics>;

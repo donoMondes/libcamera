@@ -1833,6 +1833,14 @@ void IpaBase::reportMetadata(unsigned int ipaContext)
 					 static_cast<int32_t>(blackLevelStatus->blackLevelG),
 					 static_cast<int32_t>(blackLevelStatus->blackLevelB) });
 
+	AfWindowsStatus *afWindowsStatus =
+		rpiMetadata.getLocked<AfWindowsStatus>("af.windows.status");
+	if (afWindowsStatus && !afWindowsStatus->fom.empty()) {
+		std::vector<float> fom(afWindowsStatus->fom.begin(), afWindowsStatus->fom.end());
+		libcameraMetadata_.set(controls::rpi::FocusFoMWindows,
+				       std::span<const float>(fom.data(), fom.size()));
+	}
+
 	RPiController::FocusRegions *focusStatus =
 		rpiMetadata.getLocked<RPiController::FocusRegions>("focus.status");
 	if (focusStatus) {

@@ -8,6 +8,7 @@
 
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "algorithm.h"
 
@@ -66,6 +67,18 @@ public:
 	}
 	virtual void setWindows([[maybe_unused]] std::span<libcamera::Rectangle const> wins)
 	{
+	}
+	/*
+	 * AF windows, in sensor pixels, that the platform should measure
+	 * exactly with its floating focus statistics. id changes whenever the
+	 * windows change; the platform reports it back in
+	 * Statistics::focusWindowsId for the statistics that match them.
+	 * Empty when the focus statistics grid is to be used instead.
+	 */
+	virtual std::vector<libcamera::Rectangle> getStatsWindows(unsigned int &id) const
+	{
+		id = 0;
+		return {};
 	}
 	virtual void setMode(AfMode mode) = 0;
 	virtual AfMode getMode() const = 0;

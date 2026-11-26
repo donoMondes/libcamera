@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <sys/mman.h>
@@ -23,6 +24,7 @@
 #include "libpisp/frontend/frontend.hpp"
 
 #include "common/ipa_base.h"
+#include "controller/af_algorithm.h"
 #include "controller/af_status.h"
 #include "controller/agc_algorithm.h"
 #include "controller/alsc_status.h"
@@ -229,7 +231,8 @@ class IpaPiSP final : public IpaBase
 {
 public:
 	IpaPiSP()
-		: IpaBase(), fe_(nullptr), be_(nullptr)
+		: IpaBase(), fe_(nullptr), be_(nullptr), cdafCellArea_(0.0),
+		  floatingAfId_(0), floatingVariant_(0), floatingMisses_(0)
 	{
 	}
 
@@ -283,6 +286,9 @@ private:
 			  pisp_be_global_config &global);
 	void applyFocusStats(const NoiseStatus *noiseStatus);
 	void applyAF(const struct AfStatus *afStatus, ControlList &lensCtrls);
+	void updateFloatingRegions();
+	void readFloatingFocus(const pisp_statistics *stats,
+			       RPiController::Statistics &statistics);
 
 	void setDefaultConfig();
 	void setStatsAndDebin();
@@ -299,6 +305,28 @@ private:
 	utils::Duration lastExposure_;
 	std::map<std::string, utils::Duration> lastStitchExposures_;
 	HdrStatus lastStitchHdrStatus_;
+
+	/*
+	 * Exact AF windows: floating statistics regions 1 to 3 follow the AF
+	 * windows. The Front End applies a new configuration a few frames
+	 * later, so each configuration is remembered with the area of its
+	 * regions relative to region 0 (the whole image). The AGC "counted"
+	 * values of the statistics tell which configuration they come from;
+	 * consecutive configurations use slightly different insets so that a
+	 * window moved without changing its size is still told apart.
+	 */
+	struct FloatingConfig {
+		unsigned int afId;
+		unsigned int count;
+		pisp_fe_floating_stats_region regions[PISP_FLOATING_STATS_NUM_ZONES];
+		double ratio[PISP_FLOATING_STATS_NUM_ZONES];
+		double tolerance;
+	};
+	std::deque<FloatingConfig> floatingConfigs_;
+	double cdafCellArea_;
+	unsigned int floatingAfId_;
+	unsigned int floatingVariant_;
+	unsigned int floatingMisses_;
 };
 
 int32_t IpaPiSP::platformInit(const InitParams &params,
@@ -399,6 +427,8 @@ void IpaPiSP::platformPrepareIsp([[maybe_unused]] const PrepareParams &params,
 
 		if (noiseStatus)
 			applyFocusStats(noiseStatus);
+
+		updateFloatingRegions();
 
 		DecompandStatus *decompandStatus =
 			rpiMetadata.getLocked<DecompandStatus>("decompand.status");
@@ -584,9 +614,11 @@ RPiController::StatisticsPtr IpaPiSP::platformProcessStats(std::span<uint8_t> me
 						   { { 0, 0, 0, stats->agc.floating[i].Y_sum },
 						     stats->agc.floating[i].counted, 0 });
 
-	statistics->focusRegions.init({ PISP_CDAF_STATS_SIZE, PISP_CDAF_STATS_SIZE });
+	statistics->focusRegions.init({ PISP_CDAF_STATS_SIZE, PISP_CDAF_STATS_SIZE },
+				      PISP_FLOATING_STATS_NUM_ZONES);
 	for (i = 0; i < statistics->focusRegions.numRegions(); i++)
 		statistics->focusRegions.set(i, { stats->cdaf.foms[i] >> 20, 0, 0 });
+	readFloatingFocus(stats, *statistics);
 
 	if (statsMetadataOutput_) {
 		std::span statsSpan(reinterpret_cast<const uint8_t *>(stats),
@@ -1044,6 +1076,149 @@ void IpaPiSP::applyFocusStats(const NoiseStatus *noiseStatus)
 	fe_->SetCdafStats(cdaf);
 }
 
+/*
+ * Program floating statistics regions 1 to 3 on the windows the AF algorithm
+ * wants measured exactly. Called with the Front End locked.
+ */
+void IpaPiSP::updateFloatingRegions()
+{
+	RPiController::AfAlgorithm *af =
+		dynamic_cast<RPiController::AfAlgorithm *>(controller_.getAlgorithm("af"));
+	if (!af)
+		return;
+
+	unsigned int id = 0;
+	std::vector<Rectangle> wins = af->getStatsWindows(id);
+	if (id == floatingAfId_)
+		return;
+	floatingAfId_ = id;
+
+	pisp_fe_floating_stats_config config;
+	fe_->GetFloatingStats(config);
+
+	FloatingConfig record = {};
+	record.afId = id;
+	record.count = std::min<unsigned int>(wins.size(), PISP_FLOATING_STATS_NUM_ZONES - 1);
+	record.regions[0] = config.regions[0];
+	record.tolerance = 1.0;
+
+	const double area0 = static_cast<double>(config.regions[0].size_x) *
+			     config.regions[0].size_y;
+	const unsigned int variant = floatingVariant_++ % 3;
+
+	for (unsigned int i = 1; i < PISP_FLOATING_STATS_NUM_ZONES; i++) {
+		config.regions[i] = {};
+		if (i > record.count)
+			continue;
+
+		/* Sensor pixels to Front End pixels, even values. */
+		const Rectangle &w = wins[i - 1];
+		auto toFe = [](double v, double offset, double scale, unsigned int max) {
+			double fe = std::clamp((v - offset) / scale, 0.0, static_cast<double>(max));
+			return static_cast<unsigned int>(fe) & ~1u;
+		};
+		unsigned int x0 = toFe(w.x, mode_.cropX, mode_.scaleX, mode_.width);
+		unsigned int y0 = toFe(w.y, mode_.cropY, mode_.scaleY, mode_.height);
+		unsigned int x1 = toFe(w.x + static_cast<double>(w.width), mode_.cropX, mode_.scaleX, mode_.width);
+		unsigned int y1 = toFe(w.y + static_cast<double>(w.height), mode_.cropY, mode_.scaleY, mode_.height);
+		unsigned int width = std::max(16u, x1 - std::min(x0, x1));
+		unsigned int height = std::max(16u, y1 - std::min(y0, y1));
+		x0 = std::min(x0, (mode_.width - width) & ~1u);
+		y0 = std::min(y0, (mode_.height - height) & ~1u);
+
+		/* Inset steps, multiples of 4 so that offsets stay even. */
+		unsigned int sx = std::max(4u, (static_cast<unsigned int>(width * 0.03) + 3) & ~3u);
+		unsigned int sy = std::max(4u, (static_cast<unsigned int>(height * 0.03) + 3) & ~3u);
+		if (width < 8 + 2 * sx)
+			sx = 0;
+		if (height < 8 + 2 * sy)
+			sy = 0;
+
+		auto area = [&](unsigned int v) {
+			return static_cast<double>(width - v * sx) * (height - v * sy);
+		};
+		pisp_fe_floating_stats_region &r = config.regions[i];
+		r.offset_x = x0 + variant * sx / 2;
+		r.offset_y = y0 + variant * sy / 2;
+		r.size_x = width - variant * sx;
+		r.size_y = height - variant * sy;
+
+		record.regions[i] = r;
+		record.ratio[i] = area(variant) / area0;
+		/* Accept up to 40% of the distance to the other insets. */
+		for (unsigned int v = 0; v < 3; v++) {
+			if (v != variant)
+				record.tolerance = std::min(record.tolerance,
+							    0.4 * std::abs(area(v) / area(variant) - 1.0));
+		}
+	}
+
+	fe_->SetFloatingStats(config);
+
+	if (!record.count) {
+		floatingConfigs_.clear();
+		LOG(IPARPI, Debug) << "Floating focus regions off (AF windows " << id << ")";
+		return;
+	}
+
+	floatingConfigs_.push_front(record);
+	if (floatingConfigs_.size() > 3)
+		floatingConfigs_.pop_back();
+	floatingMisses_ = 0;
+
+	LOG(IPARPI, Debug) << "Floating focus regions for AF windows " << id
+			   << ": " << record.count << " region(s), inset " << variant
+			   << ", tolerance " << record.tolerance;
+}
+
+/*
+ * Identify which floating configuration the statistics were measured with,
+ * and pass the floating CDAF figures of merit of the AF windows, normalised
+ * to the area of a grid cell.
+ */
+void IpaPiSP::readFloatingFocus(const pisp_statistics *stats,
+				RPiController::Statistics &statistics)
+{
+	const double counted0 = stats->agc.floating[0].counted;
+	if (floatingConfigs_.empty() || counted0 <= 0.0 || cdafCellArea_ <= 0.0)
+		return;
+
+	const FloatingConfig *best = nullptr;
+	double bestError = 0.0;
+	for (const FloatingConfig &config : floatingConfigs_) {
+		double error = 0.0;
+		for (unsigned int i = 1; i <= config.count; i++) {
+			double ratio = stats->agc.floating[i].counted / counted0;
+			error = std::max(error, std::abs(ratio / config.ratio[i] - 1.0));
+		}
+		if (!best || error < bestError) {
+			best = &config;
+			bestError = error;
+		}
+	}
+
+	if (!best || bestError >= best->tolerance) {
+		if (++floatingMisses_ == 60)
+			LOG(IPARPI, Warning)
+				<< "Floating focus statistics do not match the programmed "
+				<< "AF windows, the AF uses the focus grid";
+		return;
+	}
+	floatingMisses_ = 0;
+
+	statistics.focusWindowsId = best->afId;
+	for (unsigned int i = 0; i <= best->count; i++) {
+		const pisp_fe_floating_stats_region &r = best->regions[i];
+		uint32_t area = static_cast<uint32_t>(r.size_x) * r.size_y;
+		if (!area)
+			continue;
+		double fom = std::ldexp(static_cast<double>(stats->cdaf.floating[i]), -20) *
+			     cdafCellArea_ / area;
+		statistics.focusRegions.setFloating(i, { static_cast<uint64_t>(std::lround(fom)),
+							 area, 0 });
+	}
+}
+
 void IpaPiSP::applyAF(const struct AfStatus *afStatus, ControlList &lensCtrls)
 {
 	if (afStatus->lensSetting) {
@@ -1144,6 +1319,14 @@ void IpaPiSP::setStatsAndDebin()
 	floatingStatsConfig.regions[0].size_x = mode_.width;
 	floatingStatsConfig.regions[0].size_y = mode_.height;
 	fe_->SetFloatingStats(floatingStatsConfig);
+
+	/* Regions 1 to 3 are programmed again for the AF windows, if any. */
+	floatingConfigs_.clear();
+	floatingAfId_ = 0;
+	floatingMisses_ = 0;
+	/* Size of a CDAF grid cell, as computed by libpisp (finalise_cdaf). */
+	cdafCellArea_ = std::max(2, (mode_.width / PISP_CDAF_STATS_SIZE) & ~1) *
+			static_cast<double>(std::max(2, (mode_.height / PISP_CDAF_STATS_SIZE) & ~1));
 
 	pisp_be_global_config beGlobal;
 	be_->GetGlobal(beGlobal);
