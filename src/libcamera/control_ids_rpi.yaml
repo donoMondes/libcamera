@@ -422,4 +422,38 @@ controls:
         to sensor saturation for neutral highlights. 0.0 means no clipping.
 
         \sa RawHistogram
+  - GammaProfile:
+      type: int32_t
+      direction: inout
+      description: |
+        Select the tone curve of the processed image: the tuning's standard
+        curve, or a log profile for grading.
+
+        A log profile replaces the curve with the exact transfer function
+        given in the tuning file ("log_profiles" in "rpi.contrast"), converts
+        the colours to the profile's gamut after the colour correction
+        matrix, and shifts the exposure target so that mid grey lands where
+        the curve expects it (the shift is added to ExposureValue, which keeps
+        its meaning for the user). Adaptive contrast enhancement, Brightness
+        and Contrast are not applied while a log profile is in use.
+
+        For faithful values, use the Rec709 colour space on the stream (the
+        Y'CbCr matrix and range of S-Log3 and F-Log recordings) and tag the
+        file accordingly, record in 10 bits or more, and leave Saturation at
+        1.0 and HdrMode off. The PiSP gamma LUT has 64 fixed segments: the
+        curve is accurate from about 2 stops below mid grey upwards, and only
+        approximated in the deep shadows (see the tuning tools).
+
+        Only the profiles present in the tuning file are offered.
+
+      enum:
+        - name: Standard
+          value: 0
+          description: The tuning's standard gamma curve.
+        - name: SLog3
+          value: 1
+          description: Sony S-Log3 curve with S-Gamut3.Cine primaries.
+        - name: FLog
+          value: 2
+          description: Fujifilm F-Log curve with F-Gamut (Rec.2020) primaries.
 ...

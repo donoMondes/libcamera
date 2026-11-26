@@ -113,6 +113,12 @@ private:
 	bool apertureAuto_;
 	bool monoSensor_;
 
+	/* ExposureValue set by the application, and the gamma profile's offset. */
+	double userEv_;
+	double gammaEvOffset_;
+	void applyEv();
+	void addGammaProfileInfo(ControlInfoMap::Map &ctrlMap);
+
 	std::array<RPiController::Metadata, numMetadataContexts> rpiMetadata_;
 
 	/*

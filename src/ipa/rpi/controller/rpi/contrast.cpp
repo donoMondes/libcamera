@@ -4,7 +4,9 @@
  *
  * contrast (gamma) control algorithm
  */
+#include <algorithm>
 #include <stdint.h>
+#include <string>
 
 #include <libcamera/base/log.h>
 
@@ -29,7 +31,8 @@ LOG_DEFINE_CATEGORY(RPiContrast)
 #define NAME "rpi.contrast"
 
 Contrast::Contrast(Controller *controller)
-	: ContrastAlgorithm(controller), brightness_(0.0), contrast_(1.0)
+	: ContrastAlgorithm(controller), brightness_(0.0), contrast_(1.0),
+	  profile_(0)
 {
 }
 
@@ -55,7 +58,85 @@ int Contrast::read(const libcamera::ValueNode &params)
 	config_.hiMax = params["hi_max"].get<double>(2000);
 
 	config_.gammaCurve = params["gamma_curve"].get<ipa::Pwl>(ipa::Pwl{});
-	return config_.gammaCurve.empty() ? -EINVAL : 0;
+	if (config_.gammaCurve.empty())
+		return -EINVAL;
+
+	/*
+	 * Optional log profiles. Each one gives the exact curve to use in place
+	 * of gamma_curve (16 bits, ideally on the hardware LUT knots), an
+	 * optional "gamut_matrix" (row-major, linear Rec.709 to the profile's
+	 * gamut) and the exposure offset in stops ("ev_offset") that puts mid
+	 * grey where the curve expects it.
+	 */
+	static const std::map<std::string, unsigned int> profileIds = {
+		{ "s-log3", 1 },
+		{ "f-log", 2 },
+	};
+	logProfiles_.clear();
+	if (params.contains("log_profiles")) {
+		for (const auto &[key, value] : params["log_profiles"].asDict()) {
+			auto id = profileIds.find(key);
+			if (id == profileIds.end()) {
+				LOG(RPiContrast, Warning)
+					<< "Unknown log profile \"" << key << "\", ignored";
+				continue;
+			}
+
+			LogProfile profile;
+			profile.gammaCurve = value["gamma_curve"].get<ipa::Pwl>(ipa::Pwl{});
+			if (profile.gammaCurve.empty()) {
+				LOG(RPiContrast, Error)
+					<< "Log profile " << key << ": no gamma_curve";
+				return -EINVAL;
+			}
+
+			profile.gamutValid = false;
+			profile.gamutMatrix = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+			if (value.contains("gamut_matrix")) {
+				const auto &m = value["gamut_matrix"];
+				if (m.size() != 9) {
+					LOG(RPiContrast, Error)
+						<< "Log profile " << key
+						<< ": gamut_matrix needs 9 values";
+					return -EINVAL;
+				}
+				unsigned int i = 0;
+				for (const auto &c : m.asList())
+					profile.gamutMatrix[i++] = c.get<double>(0.0);
+				profile.gamutValid = true;
+			}
+
+			profile.evOffset = value["ev_offset"].get<double>(0.0);
+			logProfiles_[id->second] = std::move(profile);
+			LOG(RPiContrast, Debug)
+				<< "Log profile " << key << " (" << id->second
+				<< ") ev_offset " << logProfiles_[id->second].evOffset;
+		}
+	}
+
+	return 0;
+}
+
+std::vector<unsigned int> Contrast::gammaProfiles() const
+{
+	std::vector<unsigned int> profiles = { 0 };
+	for (const auto &[id, profile] : logProfiles_)
+		profiles.push_back(id);
+	return profiles;
+}
+
+bool Contrast::setGammaProfile(unsigned int profile)
+{
+	if (profile != 0 && !logProfiles_.count(profile))
+		return false;
+	profile_ = profile;
+	return true;
+}
+
+double Contrast::gammaProfileEvOffset() const
+{
+	auto it = logProfiles_.find(profile_);
+	return it == logProfiles_.end() ? 0.0 : it->second.evOffset;
 }
 
 void Contrast::setBrightness(double brightness)
@@ -161,6 +242,23 @@ void Contrast::process(StatisticsPtr &stats,
 		       [[maybe_unused]] Metadata *imageMetadata)
 {
 	Histogram &histogram = stats->yHist;
+
+	/*
+	 * A log profile is an exact transfer function: no contrast enhancement
+	 * and no manual brightness or contrast, which would break it.
+	 */
+	auto it = logProfiles_.find(profile_);
+	if (it != logProfiles_.end()) {
+		status_.brightness = brightness_;
+		status_.contrast = contrast_;
+		status_.gammaCurve = it->second.gammaCurve;
+		status_.profile = profile_;
+		status_.gamutValid = it->second.gamutValid;
+		std::copy(it->second.gamutMatrix.begin(),
+			  it->second.gamutMatrix.end(), status_.gamutMatrix);
+		return;
+	}
+
 	/*
 	 * We look at the histogram and adjust the gamma curve in the following
 	 * ways: 1. Adjust the gamma curve so as to pull the start of the
@@ -188,6 +286,8 @@ void Contrast::process(StatisticsPtr &stats,
 	status_.brightness = brightness_;
 	status_.contrast = contrast_;
 	status_.gammaCurve = std::move(gammaCurve);
+	status_.profile = 0;
+	status_.gamutValid = false;
 }
 
 /* Register algorithm with the system. */

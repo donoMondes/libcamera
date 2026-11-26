@@ -260,7 +260,8 @@ private:
 	void applyCAC(const CacStatus *cacStatus, pisp_be_global_config &global);
 	void applyContrast(const ContrastStatus *contrastStatus,
 			   pisp_be_global_config &global);
-	void applyCCM(const CcmStatus *ccmStatus, pisp_be_global_config &global);
+	void applyCCM(const CcmStatus *ccmStatus, const ContrastStatus *contrastStatus,
+		      pisp_be_global_config &global);
 	void applyBlackLevel(const BlackLevelStatus *blackLevelStatus,
 			     pisp_be_global_config &global);
 	void applyLensShading(const AlscStatus *alscStatus,
@@ -423,7 +424,7 @@ void IpaPiSP::platformPrepareIsp([[maybe_unused]] const PrepareParams &params,
 
 	CcmStatus *ccmStatus = rpiMetadata.getLocked<CcmStatus>("ccm.status");
 	if (ccmStatus)
-		applyCCM(ccmStatus, global);
+		applyCCM(ccmStatus, contrastStatus, global);
 
 	AlscStatus *alscStatus = rpiMetadata.getLocked<AlscStatus>("alsc.status");
 	if (alscStatus)
@@ -696,12 +697,30 @@ void IpaPiSP::applyContrast(const ContrastStatus *contrastStatus,
 	}
 }
 
-void IpaPiSP::applyCCM(const CcmStatus *ccmStatus, pisp_be_global_config &global)
+void IpaPiSP::applyCCM(const CcmStatus *ccmStatus, const ContrastStatus *contrastStatus,
+		       pisp_be_global_config &global)
 {
 	pisp_be_ccm_config ccm = {};
+	double matrix[9];
+
+	/*
+	 * A log profile converts the CCM output (linear Rec.709) to its own
+	 * gamut: the hardware gets gamut * ccm.
+	 */
+	if (contrastStatus && contrastStatus->gamutValid) {
+		const double *g = contrastStatus->gamutMatrix;
+		const double *c = ccmStatus->matrix;
+		for (unsigned int r = 0; r < 3; r++)
+			for (unsigned int k = 0; k < 3; k++)
+				matrix[r * 3 + k] = g[r * 3 + 0] * c[0 * 3 + k] +
+						    g[r * 3 + 1] * c[1 * 3 + k] +
+						    g[r * 3 + 2] * c[2 * 3 + k];
+	} else {
+		std::copy(ccmStatus->matrix, ccmStatus->matrix + 9, matrix);
+	}
 
 	for (unsigned int i = 0; i < 9; i++)
-		ccm.coeffs[i] = clampField(ccmStatus->matrix[i], 14, 10, true);
+		ccm.coeffs[i] = clampField(matrix[i], 14, 10, true);
 
 	be_->SetCcm(ccm);
 	global.rgb_enables |= PISP_BE_RGB_ENABLE_CCM;

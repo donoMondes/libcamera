@@ -173,6 +173,8 @@ int32_t IpaBase::init(const IPASettings &settings, const InitParams &params, Ini
 	lensPresent_ = params.lensPresent;
 	irisPresent_ = false;
 	apertureAuto_ = false;
+	userEv_ = 0.0;
+	gammaEvOffset_ = 0.0;
 
 	controller_.initialise();
 	helper_->setHwConfig(controller_.getHardwareConfig());
@@ -189,6 +191,8 @@ int32_t IpaBase::init(const IPASettings &settings, const InitParams &params, Ini
 	monoSensor_ = params.sensorInfo.cfaPattern == properties::draft::ColorFilterArrangementMONO;
 	if (!monoSensor_)
 		ctrlMap.merge(ControlInfoMap::Map(ipaColourControls));
+
+	addGammaProfileInfo(ctrlMap);
 
 	result->controlInfo = ControlInfoMap(std::move(ctrlMap), controls::controls);
 
@@ -343,6 +347,8 @@ int32_t IpaBase::configure(const IPACameraSensorInfo &sensorInfo, const ConfigPa
 		ctrlMap[&controls::rpi::ApertureMode] =
 			ControlInfo(modes, ControlValue(controls::rpi::ApertureModeManual));
 	}
+
+	addGammaProfileInfo(ctrlMap);
 
 	result->controlInfo = ControlInfoMap(std::move(ctrlMap), controls::controls);
 
@@ -1187,10 +1193,11 @@ void IpaBase::applyControls(const ControlList &controls)
 
 			/*
 			 * The SetEv() function takes in a direct exposure multiplier.
-			 * So convert to 2^EV
+			 * applyEv() converts to 2^EV, adding the gamma profile's
+			 * offset.
 			 */
-			double ev = pow(2.0, ctrl.second.get<float>());
-			agc->setEv(0, ev);
+			userEv_ = ctrl.second.get<float>();
+			applyEv();
 			libcameraMetadata_.set(controls::ExposureValue,
 					       ctrl.second.get<float>());
 			break;
@@ -1567,6 +1574,24 @@ void IpaBase::applyControls(const ControlList &controls)
 			AfAlgorithm *af = dynamic_cast<AfAlgorithm *>(controller_.getAlgorithm("af"));
 			if (!af || !af->syncLensPosition(ctrl.second.get<int32_t>()))
 				LOG(IPARPI, Warning) << "Could not set LENS_POSITION_SYNC";
+			break;
+		}
+
+		case controls::rpi::GAMMA_PROFILE: {
+			RPiController::ContrastAlgorithm *contrast =
+				dynamic_cast<RPiController::ContrastAlgorithm *>(
+					controller_.getAlgorithm("contrast"));
+			int32_t profile = ctrl.second.get<int32_t>();
+			if (!contrast || profile < 0 ||
+			    !contrast->setGammaProfile(static_cast<unsigned int>(profile))) {
+				LOG(IPARPI, Warning)
+					<< "Gamma profile " << profile << " not available";
+				break;
+			}
+
+			gammaEvOffset_ = contrast->gammaProfileEvOffset();
+			applyEv();
+			libcameraMetadata_.set(controls::rpi::GammaProfile, profile);
 			break;
 		}
 
@@ -1986,6 +2011,30 @@ void IpaBase::applyFrameDurations(Duration minFrameDuration, Duration maxFrameDu
 		LOG(IPARPI, Debug) << "setting sync frame duration to  " << duration;
 		sync->setFrameDuration(duration);
 	}
+}
+
+void IpaBase::addGammaProfileInfo(ControlInfoMap::Map &ctrlMap)
+{
+	/* Offer GammaProfile only when the tuning has log profiles. */
+	RPiController::ContrastAlgorithm *contrast =
+		dynamic_cast<RPiController::ContrastAlgorithm *>(controller_.getAlgorithm("contrast"));
+	if (!contrast)
+		return;
+
+	std::vector<ControlValue> profiles;
+	for (unsigned int p : contrast->gammaProfiles())
+		profiles.emplace_back(static_cast<int32_t>(p));
+	if (profiles.size() > 1)
+		ctrlMap[&controls::rpi::GammaProfile] =
+			ControlInfo(profiles, ControlValue(controls::rpi::GammaProfileStandard));
+}
+
+void IpaBase::applyEv()
+{
+	RPiController::AgcAlgorithm *agc =
+		dynamic_cast<RPiController::AgcAlgorithm *>(controller_.getAlgorithm("agc"));
+	if (agc)
+		agc->setEv(0, std::pow(2.0, userEv_ + gammaEvOffset_));
 }
 
 void IpaBase::sendIrisCommand(int32_t hwValue)
