@@ -19,6 +19,14 @@ public:
 	virtual void initialValues(double &gainR, double &gainB) = 0;
 	virtual void setMode(std::string const &modeName) = 0;
 	virtual void setManualGains(double manualR, double manualB) = 0;
+	/*
+	 * Multipliers applied to the red and blue gains after the AWB, in all
+	 * modes (auto, manual gains, colour temperature). 1.0 = no shift.
+	 */
+	virtual void setGainsShift([[maybe_unused]] double shiftR,
+				   [[maybe_unused]] double shiftB)
+	{
+	}
 	virtual void setColourTemperature(double temperatureK) = 0;
 	virtual void enableAuto() = 0;
 	virtual void disableAuto() = 0;

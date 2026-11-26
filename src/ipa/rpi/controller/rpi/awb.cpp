@@ -6,6 +6,8 @@
  */
 #include "awb.h"
 
+#include <algorithm>
+
 #include "../lux_status.h"
 
 #include "alsc_status.h"
@@ -133,6 +135,7 @@ Awb::Awb(Controller *controller)
 	asyncAbort_ = asyncStart_ = asyncStarted_ = asyncFinished_ = false;
 	mode_ = nullptr;
 	manualR_ = manualB_ = 0.0;
+	shiftR_ = shiftB_ = 1.0;
 	asyncThread_ = std::thread(std::bind(&Awb::asyncFunc, this));
 }
 
@@ -247,11 +250,35 @@ void Awb::setColourTemperature(double temperatureK)
 	prevSyncResults_ = syncResults_;
 }
 
+void Awb::setGainsShift(double shiftR, double shiftB)
+{
+	/* Keep the shift sane: at most two stops either way. */
+	shiftR_ = std::clamp(shiftR, 0.25, 4.0);
+	shiftB_ = std::clamp(shiftB, 0.25, 4.0);
+	LOG(RPiAwb, Debug) << "Gains shift r " << shiftR_ << " b " << shiftB_;
+}
+
+/*
+ * The shift is applied to a copy, never to prevSyncResults_, so that it does
+ * not feed back into the IIR filter or into the colour temperature estimate.
+ * The AWB statistics are taken before the white balance gains, so the AWB
+ * itself never sees the shift either.
+ */
+AwbStatus Awb::shiftedStatus() const
+{
+	AwbStatus status = prevSyncResults_;
+	status.gainR *= shiftR_;
+	status.gainB *= shiftB_;
+	status.shiftR = shiftR_;
+	status.shiftB = shiftB_;
+	return status;
+}
+
 void Awb::switchMode([[maybe_unused]] CameraMode const &cameraMode,
 		     Metadata *metadata)
 {
 	/* Let other algorithms know the current white balance values. */
-	metadata->set("awb.status", prevSyncResults_);
+	metadata->set("awb.status", shiftedStatus());
 }
 
 bool Awb::isAutoEnabled() const
@@ -320,11 +347,12 @@ void Awb::prepare(Metadata *imageMetadata)
 				 (1.0 - speed) * prevSyncResults_.gainG;
 	prevSyncResults_.gainB = speed * syncResults_.gainB +
 				 (1.0 - speed) * prevSyncResults_.gainB;
-	imageMetadata->set("awb.status", prevSyncResults_);
+	AwbStatus status = shiftedStatus();
+	imageMetadata->set("awb.status", status);
 	LOG(RPiAwb, Debug)
-		<< "Using AWB gains r " << prevSyncResults_.gainR << " g "
-		<< prevSyncResults_.gainG << " b "
-		<< prevSyncResults_.gainB;
+		<< "Using AWB gains r " << status.gainR << " g "
+		<< status.gainG << " b " << status.gainB
+		<< " (shift r " << shiftR_ << " b " << shiftB_ << ")";
 }
 
 void Awb::process(StatisticsPtr &stats, Metadata *imageMetadata)

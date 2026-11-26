@@ -17,4 +17,7 @@ struct AwbStatus {
 	double gainR;
 	double gainG;
 	double gainB;
+	/* White balance shift already included in gainR and gainB */
+	double shiftR = 1.0;
+	double shiftB = 1.0;
 };

@@ -73,6 +73,7 @@ public:
 	void initialValues(double &gainR, double &gainB) override;
 	void setMode(std::string const &name) override;
 	void setManualGains(double manualR, double manualB) override;
+	void setGainsShift(double shiftR, double shiftB) override;
 	void setColourTemperature(double temperatureK) override;
 	void enableAuto() override;
 	void disableAuto() override;
@@ -145,6 +146,10 @@ private:
 	int frameCount_; /* counts up to startup_frames */
 	AwbStatus syncResults_;
 	AwbStatus prevSyncResults_;
+	/* Applied on top of prevSyncResults_ when publishing awb.status. */
+	double shiftR_;
+	double shiftB_;
+	AwbStatus shiftedStatus() const;
 	std::string modeName_;
 
 	/*

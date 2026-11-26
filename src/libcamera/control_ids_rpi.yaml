@@ -336,4 +336,26 @@ controls:
         position (through the inverse of the tuning file's "map") without
         any slew, so the lens is not moved. Send it in the same request as
         AfTrigger to start the next scan from the real lens position.
+
+  - ColourGainsShift:
+      type: float
+      direction: inout
+      description: |
+        White balance shift, as multipliers applied to the red and blue
+        colour gains, in that order. 1.0 means no shift.
+
+        The shift is applied on top of whatever the AWB produces: automatic
+        gains (the AWB keeps tracking the scene), manual ColourGains, or the
+        gains derived from ColourTemperature. Applications should therefore
+        send unshifted manual gains. The ColourGains metadata reports the
+        shifted gains actually applied by the ISP, so a DNG AsShotNeutral
+        computed from it includes the shift.
+
+        For a Fujifilm-style grid, an amber/blue step a and a green/magenta
+        step m can be mapped for example to red = (1 + a) * (1 + m) and
+        blue = (1 - a) * (1 + m), the step size being chosen by the
+        application.
+
+        Reported in the metadata as the shift used for the frame.
+      size: [2]
 ...

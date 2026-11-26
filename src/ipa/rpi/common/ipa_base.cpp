@@ -103,6 +103,7 @@ const ControlInfoMap::Map ipaColourControls{
 	{ &controls::ColourCorrectionMatrix, ControlInfo(0.0f, 8.0f) },
 	{ &controls::ColourTemperature, ControlInfo(100, 100000) },
 	{ &controls::Saturation, ControlInfo(0.0f, 32.0f, 1.0f) },
+	{ &controls::rpi::ColourGainsShift, ControlInfo(0.25f, 4.0f, 1.0f) },
 };
 
 /* IPA controls handled conditionally, if the lens has a focus control */
@@ -1493,6 +1494,27 @@ void IpaBase::applyControls(const ControlList &controls)
 			break;
 		}
 
+		case controls::rpi::COLOUR_GAINS_SHIFT: {
+			if (monoSensor_)
+				break;
+
+			RPiController::AwbAlgorithm *awb = dynamic_cast<RPiController::AwbAlgorithm *>(
+				controller_.getAlgorithm("awb"));
+			if (!awb) {
+				LOG(IPARPI, Warning)
+					<< "Could not set COLOUR_GAINS_SHIFT - no AWB algorithm";
+				break;
+			}
+
+			auto shift = ctrl.second.get<std::span<const float>>();
+			if (shift.size() != 2) {
+				LOG(IPARPI, Warning) << "COLOUR_GAINS_SHIFT needs 2 values";
+				break;
+			}
+			awb->setGainsShift(shift[0], shift[1]);
+			break;
+		}
+
 		case controls::HDR_MODE: {
 			HdrAlgorithm *hdr = dynamic_cast<HdrAlgorithm *>(controller_.getAlgorithm("hdr"));
 			if (!hdr) {
@@ -1695,6 +1717,9 @@ void IpaBase::reportMetadata(unsigned int ipaContext)
 		libcameraMetadata_.set(controls::ColourGains, { static_cast<float>(awbStatus->gainR),
 								static_cast<float>(awbStatus->gainB) });
 		libcameraMetadata_.set(controls::ColourTemperature, awbStatus->temperatureK);
+		libcameraMetadata_.set(controls::rpi::ColourGainsShift,
+				       { static_cast<float>(awbStatus->shiftR),
+					 static_cast<float>(awbStatus->shiftB) });
 	}
 
 	BlackLevelStatus *blackLevelStatus = rpiMetadata.getLocked<BlackLevelStatus>("black_level.status");
