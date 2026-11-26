@@ -6,6 +6,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <mutex>
 #include <string>
@@ -249,6 +250,7 @@ private:
 				RPiController::Metadata &rpiMetadata) override;
 	void platformPrepareAgc(RPiController::Metadata &rpiMetadata) override;
 	RPiController::StatisticsPtr platformProcessStats(std::span<uint8_t> mem) override;
+	void publishRawHistogram(const uint32_t *histogram);
 
 	void handleControls(const ControlList &controls) override;
 
@@ -516,6 +518,40 @@ void IpaPiSP::platformPrepareAgc(RPiController::Metadata &rpiMetadata)
 	be_->SetGlobal(global);
 }
 
+/*
+ * Report the Front End luminance histogram (linear, before digital gain and
+ * tone curve) reduced to 64 bins, and the fraction of pixels at or near full
+ * scale. This costs a pass over 1024 bins per frame and no image access.
+ */
+void IpaPiSP::publishRawHistogram(const uint32_t *histogram)
+{
+	constexpr unsigned int kBins = 64;
+	constexpr unsigned int kGroup = PISP_AGC_STATS_NUM_BINS / kBins;
+	static_assert(PISP_AGC_STATS_NUM_BINS % kBins == 0);
+	/* Same "saturated" level as the AGC's highlight constraints. */
+	constexpr unsigned int kClipBin = PISP_AGC_STATS_NUM_BINS * 98 / 100;
+
+	uint64_t total = 0, clipped = 0;
+	std::array<uint64_t, kBins> sums = {};
+	for (unsigned int i = 0; i < PISP_AGC_STATS_NUM_BINS; i++) {
+		sums[i / kGroup] += histogram[i];
+		total += histogram[i];
+		if (i >= kClipBin)
+			clipped += histogram[i];
+	}
+
+	std::array<float, kBins> bins = {};
+	if (total) {
+		for (unsigned int i = 0; i < kBins; i++)
+			bins[i] = static_cast<float>(static_cast<double>(sums[i]) / total);
+	}
+
+	libcameraMetadata_.set(controls::rpi::RawHistogram, bins);
+	libcameraMetadata_.set(controls::rpi::RawClippedFraction,
+			       total ? static_cast<float>(static_cast<double>(clipped) / total)
+				     : 0.0f);
+}
+
 RPiController::StatisticsPtr IpaPiSP::platformProcessStats(std::span<uint8_t> mem)
 {
 	using namespace RPiController;
@@ -530,6 +566,8 @@ RPiController::StatisticsPtr IpaPiSP::platformProcessStats(std::span<uint8_t> me
 	/* RGB histograms are not used, so do not populate them. */
 	statistics->yHist = RPiController::Histogram(stats->agc.histogram,
 						     PISP_AGC_STATS_NUM_BINS);
+
+	publishRawHistogram(stats->agc.histogram);
 
 	statistics->awbRegions.init({ PISP_AWB_STATS_SIZE, PISP_AWB_STATS_SIZE });
 	for (i = 0; i < statistics->awbRegions.numRegions(); i++)

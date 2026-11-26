@@ -390,4 +390,36 @@ controls:
         - name: Manual
           value: 1
           description: The aperture is set with the Aperture control.
+
+  - RawHistogram:
+      type: float
+      direction: out
+      description: |
+        Linear luminance histogram of the frame, as measured by the PiSP
+        Front End, in 64 equal bins from black to full scale. Each value is
+        the fraction of the measured pixels in that bin; they sum to 1.
+
+        The luminance is computed on the sensor data after black level
+        subtraction and white balance gains (normalised so that the smallest
+        gain is 1), and before digital gain, lens shading correction, tone
+        curve and any processing by the application. For a neutral subject,
+        sensor saturation is at the top of the scale.
+
+        Applications can use it for an exposure histogram or zebras
+        without any processing of the image; the clipping of the processed
+        image can be estimated from it and the DigitalGain metadata (pixels
+        above 1 / DigitalGain of full scale).
+
+        \sa RawClippedFraction
+      size: [64]
+
+  - RawClippedFraction:
+      type: float
+      direction: out
+      description: |
+        Fraction of the measured pixels whose linear luminance (see
+        RawHistogram) is at or above 98% of full scale, i.e. at or very close
+        to sensor saturation for neutral highlights. 0.0 means no clipping.
+
+        \sa RawHistogram
 ...
