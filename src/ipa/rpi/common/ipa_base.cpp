@@ -116,7 +116,8 @@ const ControlInfoMap::Map ipaAfControls{
 					    std::span<const Rectangle, 1>{ { Rectangle{} } }) },
 	{ &controls::AfTrigger, ControlInfo(controls::AfTriggerValues) },
 	{ &controls::AfPause, ControlInfo(controls::AfPauseValues) },
-	{ &controls::LensPosition, ControlInfo(0.0f, 32.0f, 1.0f) }
+	{ &controls::LensPosition, ControlInfo(0.0f, 32.0f, 1.0f) },
+	{ &controls::rpi::AfWindowPriority, ControlInfo(controls::rpi::AfWindowPriorityValues) }
 };
 
 /* Platform specific controls */
@@ -1483,6 +1484,19 @@ void IpaBase::applyControls(const ControlList &controls)
 			break;
 		}
 
+		case controls::rpi::AF_WINDOW_PRIORITY: {
+			AfAlgorithm *af = dynamic_cast<AfAlgorithm *>(controller_.getAlgorithm("af"));
+			if (!af) {
+				LOG(IPARPI, Warning)
+					<< "Could not set AF_WINDOW_PRIORITY - no AF algorithm";
+				break;
+			}
+			int32_t priority = ctrl.second.get<int32_t>();
+			af->setClosestPriority(priority == controls::rpi::AfWindowPriorityClosest);
+			libcameraMetadata_.set(controls::rpi::AfWindowPriority, priority);
+			break;
+		}
+
 		case controls::AF_WINDOWS: {
 			AfAlgorithm *af = dynamic_cast<AfAlgorithm *>(controller_.getAlgorithm("af"));
 			if (!af) {
@@ -1902,6 +1916,9 @@ void IpaBase::reportMetadata(unsigned int ipaContext)
 		}
 		libcameraMetadata_.set(controls::AfState, s);
 		libcameraMetadata_.set(controls::AfPauseState, p);
+		if (afStatus->focusedWindow)
+			libcameraMetadata_.set(controls::rpi::AfFocusedWindow,
+					       static_cast<int32_t>(*afStatus->focusedWindow));
 	}
 
 	/*

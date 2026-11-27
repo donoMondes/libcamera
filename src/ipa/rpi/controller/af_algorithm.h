@@ -65,6 +65,13 @@ public:
 	virtual void setMetering([[maybe_unused]] bool use_windows)
 	{
 	}
+	/*
+	 * With several AF windows, focus on the closest subject among them
+	 * rather than on their combined contrast.
+	 */
+	virtual void setClosestPriority([[maybe_unused]] bool closest)
+	{
+	}
 	virtual void setWindows([[maybe_unused]] std::span<libcamera::Rectangle const> wins)
 	{
 	}

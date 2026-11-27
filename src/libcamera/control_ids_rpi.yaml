@@ -477,4 +477,42 @@ controls:
         \sa FocusFoM
       size: [n]
 
+
+  - AfWindowPriority:
+      type: int32_t
+      direction: inout
+      description: |
+        How the AF algorithm uses several AF windows.
+
+        With several windows (AfMetering set to Windows), the AF algorithm
+        normally focuses on their combined contrast, which favours the window
+        with the most texture, often the background. With closest-subject
+        priority, a triggered or continuous scan focuses on the nearest
+        subject that shows a contrast peak in any of the windows, as the zone
+        AF of many cameras does; the window used is reported in
+        AfFocusedWindow.
+
+        Closest-subject priority needs the windows to be measured exactly
+        ("floating_regions" in "rpi.af", at most 3 windows); otherwise, and
+        with a single window, the AF behaves as with Average.
+
+        \sa AfFocusedWindow
+      enum:
+        - name: Average
+          value: 0
+          description: Focus on the combined contrast of the windows.
+        - name: Closest
+          value: 1
+          description: Focus on the closest subject among the windows.
+
+  - AfFocusedWindow:
+      type: int32_t
+      direction: out
+      description: |
+        Index, in the AfWindows list, of the window the last scan focused on
+        with closest-subject priority. Reported while AfState is Focused,
+        when a window was chosen.
+
+        \sa AfWindowPriority
+
 ...

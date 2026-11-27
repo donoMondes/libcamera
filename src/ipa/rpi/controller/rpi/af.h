@@ -6,6 +6,7 @@
  */
 #pragma once
 
+#include <array>
 #include <deque>
 
 #include "../af_algorithm.h"
@@ -61,6 +62,7 @@ public:
 	void setRange(AfRange range) override;
 	void setSpeed(AfSpeed speed) override;
 	void setMetering(bool use_windows) override;
+	void setClosestPriority(bool closest) override;
 	void setWindows(std::span<libcamera::Rectangle const> wins) override;
 	std::vector<libcamera::Rectangle> getStatsWindows(unsigned int &id) const override;
 	void setMode(AfMode mode) override;
@@ -140,6 +142,19 @@ private:
 		double contrast;
 		double phase;
 		double conf;
+		/* Contrast of each exact AF window, for closest-subject priority */
+		std::array<double, 3> win;
+		unsigned nwin;
+	};
+
+	/* What a scan pass saw in one AF window (closest-subject priority). */
+	struct WindowScan {
+		double max;
+		double min;
+		unsigned maxIndex;
+		bool significant;	/* contrast varied by more than contrastRatio */
+		bool startBracketed;	/* first sample below contrastRatio * max */
+		bool dropped;		/* last two samples below it, after the max */
 	};
 
 	struct RegionWeights {
@@ -162,8 +177,14 @@ private:
 	bool getAverageAndTestIr(const RgbyRegions &awbStats, double rgb[3]);
 	void doPDAF(double phase, double conf);
 	bool earlyTerminationByPhase(double phase);
-	double findPeak(unsigned index) const;
-	double fitSweepPeak() const;
+	double findPeak(unsigned index, int window = -1) const;
+	double fitSweepPeak(int window = -1) const;
+	double sampleContrast(unsigned k, int window) const;
+	void recordWindows(ScanRecord &record) const;
+	bool windowsInScan() const;
+	WindowScan analyseWindow(unsigned window) const;
+	int chooseClosest(bool nearward) const;
+	void selectWindow(int window);
 	double normaliseContrast(double contrast);
 	void doScan(double contrast, double phase, double conf);
 	void doSweep(double contrast);
@@ -205,6 +226,14 @@ private:
 	unsigned sweepTail_;
 	double scanRefLuma_;
 	bool windowsValid_, windowsTimedOut_;
+	/* Closest-subject priority */
+	std::vector<double> prevWindows_;
+	double windowsNorm_;
+	bool closestPriority_;
+	bool closestScan_;
+	bool passFromEnd_;
+	int chosenWindow_;
+	int focusedWindow_;
 	unsigned windowsWait_;
 	AfState reportState_;
 };

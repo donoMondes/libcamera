@@ -237,6 +237,13 @@ Af::Af(Controller *controller)
 	  scanRefLuma_(0.0),
 	  windowsValid_(false),
 	  windowsTimedOut_(false),
+	  prevWindows_(),
+	  windowsNorm_(1.0),
+	  closestPriority_(false),
+	  closestScan_(false),
+	  passFromEnd_(false),
+	  chosenWindow_(-1),
+	  focusedWindow_(-1),
 	  windowsWait_(0),
 	  reportState_(AfState::Idle)
 {
@@ -601,7 +608,7 @@ bool Af::earlyTerminationByPhase(double phase)
 	return false;
 }
 
-double Af::findPeak(unsigned i) const
+double Af::findPeak(unsigned i, int window) const
 {
 	double f = scanData_[i].focus;
 
@@ -623,9 +630,9 @@ double Af::findPeak(unsigned i) const
 		 * parabola; fitting the parabola to log(contrast) is then exact
 		 * for a Gaussian and gives a better peak with coarse steps.
 		 */
-		double ya = scanData_[i - 1].contrast;
-		double yb = scanData_[i].contrast;
-		double yc = scanData_[i + 1].contrast;
+		double ya = sampleContrast(i - 1, window);
+		double yb = sampleContrast(i, window);
+		double yc = sampleContrast(i + 1, window);
 		if (cfg_.gaussianPeak && ya > 0.0 && yb > 0.0 && yc > 0.0) {
 			ya = std::log(ya);
 			yb = std::log(yb);
@@ -653,19 +660,19 @@ double Af::findPeak(unsigned i) const
  * gaussianPeak is set) over the sweep samples around the maximum, i.e. the
  * contiguous samples above contrastRatio * max plus one on each side.
  */
-double Af::fitSweepPeak() const
+double Af::fitSweepPeak(int window) const
 {
 	const unsigned n = scanData_.size();
-	const unsigned m = scanMaxIndex_;
+	const unsigned m = window < 0 ? scanMaxIndex_ : analyseWindow(window).maxIndex;
 	if (n == 0 || m >= n)
 		return ftarget_;
 
 	const double fm = scanData_[m].focus;
-	const double thresh = cfg_.speeds[speed_].contrastRatio * scanData_[m].contrast;
+	const double thresh = cfg_.speeds[speed_].contrastRatio * sampleContrast(m, window);
 	unsigned lo = m, hi = m;
-	while (lo > 0 && scanData_[lo - 1].contrast >= thresh)
+	while (lo > 0 && sampleContrast(lo - 1, window) >= thresh)
 		lo--;
-	while (hi + 1 < n && scanData_[hi + 1].contrast >= thresh)
+	while (hi + 1 < n && sampleContrast(hi + 1, window) >= thresh)
 		hi++;
 	if (lo > 0)
 		lo--;
@@ -674,13 +681,13 @@ double Af::fitSweepPeak() const
 
 	bool useLog = cfg_.gaussianPeak;
 	for (unsigned k = lo; k <= hi && useLog; k++)
-		useLog = scanData_[k].contrast > 0.0;
+		useLog = sampleContrast(k, window) > 0.0;
 
 	double s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, t0 = 0, t1 = 0, t2 = 0;
 	double xmin = 0.0, xmax = 0.0;
 	for (unsigned k = lo; k <= hi; k++) {
 		double x = scanData_[k].focus - fm;
-		double y = useLog ? std::log(scanData_[k].contrast) : scanData_[k].contrast;
+		double y = useLog ? std::log(sampleContrast(k, window)) : sampleContrast(k, window);
 		double x2 = x * x;
 		s0 += 1;
 		s1 += x;
@@ -708,8 +715,110 @@ double Af::fitSweepPeak() const
 	}
 
 	LOG(RPiAf, Debug) << "FitSweepPeak: " << f << " from " << (hi - lo + 1)
+			  << (window < 0 ? "" : " samples of window ") << (window < 0 ? "" : std::to_string(window))
 			  << " samples" << (useLog ? " (log)" : "");
 	return f;
+}
+
+/*
+ * Closest-subject priority. With several exact AF windows, a scan records the
+ * contrast of each window and focuses on the nearest one that shows a peak,
+ * rather than on their combined contrast (which favours the window with the
+ * most texture, often the background):
+ * - a pass towards near scans up to the near limit, then takes the closest
+ *   window whose peak it bracketed;
+ * - a pass towards far stops at the first window whose peak it bracketed,
+ *   which is the closest one beyond the start of the pass.
+ * The scan therefore goes towards near first. Windows whose contrast does not
+ * vary by more than contrastRatio over the pass are ignored.
+ */
+double Af::sampleContrast(unsigned k, int window) const
+{
+	return window < 0 ? scanData_[k].contrast : scanData_[k].win[window];
+}
+
+void Af::recordWindows(ScanRecord &record) const
+{
+	record.nwin = 0;
+	if (!closestScan_ || !windowsValid_ ||
+	    prevWindows_.size() != statsWindows_.size())
+		return;
+	for (unsigned w = 0; w < prevWindows_.size() && w < record.win.size(); w++)
+		record.win[w] = prevWindows_[w] * windowsNorm_;
+	record.nwin = std::min<unsigned>(prevWindows_.size(), record.win.size());
+}
+
+bool Af::windowsInScan() const
+{
+	if (!closestScan_ || statsWindows_.size() < 2 || scanData_.empty())
+		return false;
+	for (const auto &r : scanData_) {
+		if (r.nwin != statsWindows_.size())
+			return false;
+	}
+	return true;
+}
+
+Af::WindowScan Af::analyseWindow(unsigned window) const
+{
+	const double ratio = cfg_.speeds[speed_].contrastRatio;
+	const unsigned n = scanData_.size();
+	WindowScan ws = { 0.0, 1.0e18, 0, false, false, false };
+
+	for (unsigned k = 0; k < n; k++) {
+		double c = scanData_[k].win[window];
+		if (k == 0 || c > ws.max) {
+			ws.max = c;
+			ws.maxIndex = k;
+		}
+		ws.min = std::min(ws.min, c);
+	}
+	if (!n)
+		return ws;
+
+	ws.significant = ws.min < ratio * ws.max;
+	ws.startBracketed = scanData_[0].win[window] < ratio * ws.max;
+	ws.dropped = n >= 2 && ws.maxIndex + 2 < n &&
+		     scanData_[n - 1].win[window] < ratio * ws.max &&
+		     scanData_[n - 2].win[window] < ratio * ws.max;
+	return ws;
+}
+
+int Af::chooseClosest(bool nearward) const
+{
+	int best = -1;
+	double bestFocus = 0.0;
+
+	for (unsigned w = 0; w < statsWindows_.size(); w++) {
+		WindowScan ws = analyseWindow(w);
+		if (!ws.significant)
+			continue;
+		/* A peak at the very start may lie beyond it, unless at a limit. */
+		if (!ws.startBracketed && !passFromEnd_)
+			continue;
+		/* Towards near, a peak still rising at the limit is at the limit. */
+		bool peak = ws.dropped ||
+			    (nearward && ws.maxIndex + 1 == scanData_.size());
+		if (!peak)
+			continue;
+		double f = scanData_[ws.maxIndex].focus;
+		if (best < 0 || f > bestFocus) {
+			best = static_cast<int>(w);
+			bestFocus = f;
+		}
+	}
+	return best;
+}
+
+void Af::selectWindow(int window)
+{
+	WindowScan ws = analyseWindow(window);
+	chosenWindow_ = window;
+	scanMaxContrast_ = ws.max;
+	scanMinContrast_ = ws.min;
+	scanMaxIndex_ = ws.maxIndex;
+	LOG(RPiAf, Debug) << "Closest subject in window " << window
+			  << " at " << scanData_[ws.maxIndex].focus;
 }
 
 /*
@@ -764,7 +873,8 @@ void Af::doSweep(double contrast)
 	}
 	if (contrast < scanMinContrast_)
 		scanMinContrast_ = contrast;
-	scanData_.emplace_back(ScanRecord{ focus, contrast, 0.0, 0.0 });
+	scanData_.emplace_back(ScanRecord{ focus, contrast, 0.0, 0.0, {}, 0 });
+	recordWindows(scanData_.back());
 
 	/* At a limit, keep sampling until the in-flight frames have arrived. */
 	bool atLimit = (scanStep_ >= 0.0) ? ftarget_ >= rg.focusMax
@@ -777,6 +887,39 @@ void Af::doSweep(double contrast)
 	bool dropped = n >= 2 &&
 		       scanData_[n - 1].contrast < sp.contrastRatio * scanMaxContrast_ &&
 		       scanData_[n - 2].contrast < sp.contrastRatio * scanMaxContrast_;
+
+	/*
+	 * Closest-subject priority: towards near, go on to the limit; towards
+	 * far, stop at the first window whose peak has been passed.
+	 */
+	const bool closest = windowsInScan();
+	if (closest)
+		dropped = scanStep_ < 0.0 && chooseClosest(false) >= 0;
+
+	if ((dropped || limitDone) && closest) {
+		int w = chooseClosest(scanStep_ > 0.0);
+		if (w < 0 && scanState_ == ScanState::Sweep1) {
+			LOG(RPiAf, Debug) << "Sweep: no near subject, reverse";
+			scanStep_ = -scanStep_;
+			scanState_ = ScanState::Sweep2;
+			scanData_.clear();
+			scanMaxContrast_ = 0.0;
+			scanMaxIndex_ = 0;
+			sweepTail_ = 0;
+			passFromEnd_ = true;
+			ftarget_ = std::clamp(ftarget_ + scanStep_, rg.focusMin, rg.focusMax);
+			return;
+		}
+		if (w >= 0) {
+			selectWindow(w);
+			ftarget_ = std::clamp(fitSweepPeak(w), rg.focusMin, rg.focusMax);
+			scanState_ = ScanState::Settle;
+			stepCount_ = sp.stepFrames;
+			scanData_.clear();
+			return;
+		}
+		/* No window shows a peak: fall back to the combined contrast. */
+	}
 
 	if (dropped || limitDone) {
 		if (scanState_ == ScanState::Sweep1 &&
@@ -814,20 +957,46 @@ void Af::doScan(double contrast, double phase, double conf)
 	}
 	if (contrast < scanMinContrast_)
 		scanMinContrast_ = contrast;
-	scanData_.emplace_back(ScanRecord{ ftarget_, contrast, phase, conf });
+	scanData_.emplace_back(ScanRecord{ ftarget_, contrast, phase, conf, {}, 0 });
+	if (scanState_ != ScanState::Fine)
+		recordWindows(scanData_.back());
 
-	if ((scanStep_ >= 0.0 && ftarget_ >= cfg_.ranges[range_].focusMax) ||
-	    (scanStep_ <= 0.0 && ftarget_ <= cfg_.ranges[range_].focusMin) ||
+	const bool atLimit = (scanStep_ >= 0.0 && ftarget_ >= cfg_.ranges[range_].focusMax) ||
+			     (scanStep_ <= 0.0 && ftarget_ <= cfg_.ranges[range_].focusMin);
+	const bool closest = scanState_ != ScanState::Fine && windowsInScan();
+	bool dropped = contrast < cfg_.speeds[speed_].contrastRatio * scanMaxContrast_;
+	if (closest)
+		dropped = scanStep_ < 0.0 && chooseClosest(false) >= 0;
+
+	int window = -1;
+	if (closest && (atLimit || dropped)) {
+		window = chooseClosest(scanStep_ > 0.0);
+		if (window < 0 && scanState_ == ScanState::Coarse1) {
+			LOG(RPiAf, Debug) << "Scan: no near subject, reverse";
+			scanStep_ = -scanStep_;
+			scanState_ = ScanState::Coarse2;
+			passFromEnd_ = true;
+			scanData_.clear();
+			scanMaxContrast_ = 0.0;
+			scanMaxIndex_ = 0;
+			stepCount_ = (ftarget_ == fsmooth_) ? 0 : cfg_.speeds[speed_].stepFrames;
+			return;
+		}
+		if (window >= 0)
+			selectWindow(window);
+	}
+
+	if (atLimit ||
 	    (scanState_ == ScanState::Fine && scanData_.size() >= 3) ||
-	    contrast < cfg_.speeds[speed_].contrastRatio * scanMaxContrast_) {
-		double pk = findPeak(scanMaxIndex_);
+	    dropped) {
+		double pk = findPeak(scanMaxIndex_, window);
 		/*
 		 * Finished a scan, by hitting a limit or due to constrast dropping off.
 		 * If this is a first coarse scan and we didn't bracket the peak, reverse!
 		 * If this is a fine scan, or no fine step was defined, we've finished.
 		 * Otherwise, start fine scan in opposite direction.
 		 */
-		if (scanState_ == ScanState::Coarse1 &&
+		if (window < 0 && scanState_ == ScanState::Coarse1 &&
 		    scanData_[0].contrast >= cfg_.speeds[speed_].contrastRatio * scanMaxContrast_) {
 			scanStep_ = -scanStep_;
 			scanState_ = ScanState::Coarse2;
@@ -935,6 +1104,14 @@ void Af::doAF(double contrast, double phase, double conf)
 		 * allow direct interpolation of the zero-phase lens position.]
 		 */
 		double c = normaliseContrast(contrast);
+		windowsNorm_ = contrast > 0.0 ? c / contrast : 1.0;
+		/* Once a window is chosen, the fine scan and the check use it. */
+		if (chosenWindow_ >= 0) {
+			if (windowsValid_ && static_cast<unsigned>(chosenWindow_) < prevWindows_.size())
+				c = prevWindows_[chosenWindow_] * windowsNorm_;
+			else
+				c = scanMaxContrast_ * cfg_.speeds[speed_].contrastRatio;
+		}
 
 		if (stepCount_ > 0)
 			stepCount_--;
@@ -944,6 +1121,8 @@ void Af::doAF(double contrast, double phase, double conf)
 				reportState_ = AfState::Focused;
 			else
 				reportState_ = AfState::Failed;
+			focusedWindow_ = chosenWindow_;
+			chosenWindow_ = -1;
 			if (mode_ == AfModeContinuous && !pauseFlag_ &&
 			    cfg_.speeds[speed_].dropoutFrames > 0)
 				scanState_ = ScanState::Pdaf;
@@ -1019,7 +1198,32 @@ void Af::startProgrammedScan()
 	 */
 	bool fromCurrent = mode_ == AfModeContinuous || cfg_.scanFromCurrent;
 
-	if (!initted_ || !fromCurrent ||
+	/*
+	 * Closest-subject priority needs the near side first: from the near
+	 * limit towards far (the first peak is the closest subject), or from
+	 * the current position towards near (and back if nothing is found).
+	 */
+	closestScan_ = closestPriority_ && statsWindows_.size() >= 2;
+	chosenWindow_ = -1;
+	focusedWindow_ = -1;
+	passFromEnd_ = false;
+
+	if (closestScan_) {
+		if (!initted_ || !fromCurrent ||
+		    fsmooth_ >= cfg_.ranges[range_].focusMax - 2.0 * cfg_.speeds[speed_].stepCoarse) {
+			ftarget_ = cfg_.ranges[range_].focusMax;
+			scanStep_ = -cfg_.speeds[speed_].stepCoarse;
+			scanState_ = ScanState::Coarse2;
+			passFromEnd_ = true;
+		} else {
+			if (fsmooth_ <= cfg_.ranges[range_].focusMin + 2.0 * cfg_.speeds[speed_].stepCoarse) {
+				ftarget_ = cfg_.ranges[range_].focusMin;
+				passFromEnd_ = true;
+			}
+			scanStep_ = cfg_.speeds[speed_].stepCoarse;
+			scanState_ = passFromEnd_ ? ScanState::Coarse2 : ScanState::Coarse1;
+		}
+	} else if (!initted_ || !fromCurrent ||
 	    fsmooth_ <= cfg_.ranges[range_].focusMin + 2.0 * cfg_.speeds[speed_].stepCoarse) {
 		ftarget_ = cfg_.ranges[range_].focusMin;
 		scanStep_ = cfg_.speeds[speed_].stepCoarse;
@@ -1053,6 +1257,7 @@ void Af::startProgrammedScan()
 
 void Af::goIdle()
 {
+	chosenWindow_ = -1;
 	scanState_ = ScanState::Idle;
 	reportState_ = AfState::Idle;
 	scanData_.clear();
@@ -1132,6 +1337,8 @@ void Af::prepare(Metadata *imageMetadata)
 		status.state = reportState_;
 	status.lensSetting = initted_ ? std::optional<int>(cfg_.map.eval(fsmooth_))
 				      : std::nullopt;
+	if (focusedWindow_ >= 0 && status.state == AfState::Focused)
+		status.focusedWindow = focusedWindow_;
 	imageMetadata->set("af.status", status);
 }
 
@@ -1139,6 +1346,7 @@ void Af::process(StatisticsPtr &stats, Metadata *imageMetadata)
 {
 	std::vector<double> fom;
 	windowsValid_ = getWindowsContrast(*stats, prevContrast_, fom);
+	prevWindows_ = windowsValid_ ? fom : std::vector<double>{};
 	if (windowsValid_) {
 		windowsTimedOut_ = false;
 		AfWindowsStatus windowsStatus;
@@ -1168,6 +1376,11 @@ void Af::setSpeed(AfSpeed s)
 			stepCount_ += cfg_.speeds[s].pdafFrames - cfg_.speeds[speed_].pdafFrames;
 		speed_ = s;
 	}
+}
+
+void Af::setClosestPriority(bool closest)
+{
+	closestPriority_ = closest;
 }
 
 void Af::setMetering(bool mode)

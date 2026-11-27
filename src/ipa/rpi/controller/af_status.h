@@ -33,6 +33,8 @@ struct AfStatus {
 	AfPauseState pauseState;
 	/* lensSetting should be sent to the lens driver, when valid */
 	std::optional<int> lensSetting;
+	/* AF window the last scan focused on, with closest-subject priority */
+	std::optional<int> focusedWindow;
 };
 
 /*
