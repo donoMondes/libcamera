@@ -98,7 +98,13 @@ void Lux::process(StatisticsPtr &stats, Metadata *imageMetadata)
 		double gainRatio = referenceGain_ / currentGain;
 		double exposureTimeRatio =
 			referenceExposureTime_ / deviceStatus.exposureTime;
-		double apertureRatio = referenceAperture_ / currentAperture;
+		/*
+		 * The aperture is an f-number (DeviceStatus::aperture, filled by
+		 * the iris algorithm): a larger f-number lets in less light, so
+		 * the same Y means a brighter scene. The illuminance scales with
+		 * the square of the f-number ratio.
+		 */
+		double apertureRatio = currentAperture / referenceAperture_;
 		double yRatio = currentY / referenceY_;
 		double estimatedLux = exposureTimeRatio * gainRatio *
 				      apertureRatio * apertureRatio *
